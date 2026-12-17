@@ -42,11 +42,12 @@ anyhow = "1.0.104"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
-# Windows APIs (used for the elevation check in pix_status)
+# Windows APIs (elevation check in pix_status, launched-process discovery)
 [target.'cfg(windows)'.dependencies]
 process-wrap = { version = "9.1.0", default-features = false, features = ["tokio1", "job-object"] }
 windows = { version = "0.62.2", features = [
     "Win32_Foundation",
+    "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Threading",
     "Win32_Security",
 ] }

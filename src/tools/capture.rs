@@ -8,13 +8,16 @@
 //! be resolved via elicitation (or returned as a tool error) rather than a
 //! protocol error (SEP-1303). The tool layer resolves it before calling here.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use anyhow::Result;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 
-use crate::pix::{PixTool, pixtool::TimingCaptureOptions};
+use super::launch::LaunchInputs;
+use crate::pix::PixTool;
+use crate::pix::pixtool::{TimingCaptureOptions, TimingExtendedOptions};
 use crate::security;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -42,6 +45,9 @@ pub struct GpuCaptureLaunchArgs {
     /// Working directory for the executable.
     #[serde(default)]
     pub working_dir: Option<String>,
+    /// Environment variables for the application (pixtool `--setenv`).
+    #[serde(default)]
+    pub env: Option<BTreeMap<String, String>>,
     /// Bound the capture to this many frames (default 1, range 1..=120).
     #[serde(default)]
     #[schemars(range(min = 1, max = 120))]
@@ -62,6 +68,9 @@ pub struct ProgrammaticCaptureArgs {
     /// Working directory for the executable.
     #[serde(default)]
     pub working_dir: Option<String>,
+    /// Environment variables for the application (pixtool `--setenv`).
+    #[serde(default)]
+    pub env: Option<BTreeMap<String, String>>,
     /// Maximum time to wait for the application's capture trigger. Defaults to
     /// 600 seconds; range 1..=1800. Timeout terminates the managed process tree.
     #[serde(default)]
@@ -114,6 +123,26 @@ pub struct TimingCaptureArgs {
     /// Include GPU timings. Defaults according to the selected preset.
     #[serde(default)]
     pub include_gpu_timings: Option<bool>,
+    /// Include GPU memory usage (default true; part of the GPU timing stream).
+    /// Setting false requires PIX 2612 or newer.
+    #[serde(default)]
+    pub include_gpu_memory: Option<bool>,
+    /// Capture file I/O events (PIX 2612+).
+    #[serde(default)]
+    pub file_io: Option<bool>,
+    /// Capture page fault events (PIX 2612+).
+    #[serde(default)]
+    pub page_faults: Option<bool>,
+    /// Capture VirtualAlloc/VirtualFree events (PIX 2612+).
+    #[serde(default)]
+    pub virtual_alloc_events: Option<bool>,
+    /// Capture heap allocation events (PIX 2612+).
+    #[serde(default)]
+    pub heap_alloc_events: Option<bool>,
+    /// Minimal D3D12 runtime instrumentation: GPU timings for PIX events,
+    /// markers, and command list executions only (PIX 2612+, Agility SDK 1.717+).
+    #[serde(default)]
+    pub minimal_instrumentation: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -159,6 +188,12 @@ pub struct TimingCaptureSettingsReport {
     pub cpu_samples: bool,
     pub callstacks: bool,
     pub gpu_timings: bool,
+    pub gpu_memory: bool,
+    pub file_io: bool,
+    pub page_faults: bool,
+    pub virtual_alloc_events: bool,
+    pub heap_alloc_events: bool,
+    pub minimal_instrumentation: bool,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -212,7 +247,10 @@ pub(super) fn normalize_wpix_output(raw: &str, label: &str) -> Result<PathBuf> {
         return Err(anyhow::anyhow!("{label} must not be empty"));
     }
     let path = PathBuf::from(raw);
-    if path.is_dir() {
+    // Relative outputs are written below the capture directory, so check the
+    // resolved location rather than the server's working directory.
+    let resolved = security::resolve_artifact_path(&path, label)?;
+    if resolved.is_dir() {
         return Err(anyhow::anyhow!(
             "{label} must name a file, not a directory: {}",
             path.display()
@@ -251,20 +289,10 @@ pub async fn handle_pix_gpu_capture(args: GpuCaptureArgs) -> Result<CaptureRepor
 }
 
 pub async fn handle_pix_gpu_capture_launch(args: GpuCaptureLaunchArgs) -> Result<CaptureReport> {
-    let exe_path = PathBuf::from(&args.exe_path);
     let output_path = require_output_path(args.output_path)?;
-    let cmd_args = args.args.unwrap_or_default();
-    let cmd_args_ref: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
-    let working_dir = args.working_dir.map(PathBuf::from);
+    let inputs = LaunchInputs::new(&args.exe_path, args.args, args.working_dir, args.env);
 
-    let result = PixTool::gpu_capture_launch(
-        &exe_path,
-        &cmd_args_ref,
-        &output_path,
-        working_dir.as_deref(),
-        args.frames,
-    )
-    .await?;
+    let result = PixTool::gpu_capture_launch(&inputs.spec(), &output_path, args.frames).await?;
 
     Ok(CaptureReport {
         success: true,
@@ -278,20 +306,12 @@ pub async fn handle_pix_gpu_capture_launch(args: GpuCaptureLaunchArgs) -> Result
 pub async fn handle_pix_programmatic_capture(
     args: ProgrammaticCaptureArgs,
 ) -> Result<CaptureReport> {
-    let exe_path = PathBuf::from(&args.exe_path);
     let output_path = require_output_path(args.output_path)?;
-    let cmd_args = args.args.unwrap_or_default();
-    let cmd_args_ref: Vec<&str> = cmd_args.iter().map(String::as_str).collect();
-    let working_dir = args.working_dir.map(PathBuf::from);
+    let inputs = LaunchInputs::new(&args.exe_path, args.args, args.working_dir, args.env);
 
-    let result = PixTool::programmatic_capture_launch(
-        &exe_path,
-        &cmd_args_ref,
-        &output_path,
-        working_dir.as_deref(),
-        args.timeout_seconds,
-    )
-    .await?;
+    let result =
+        PixTool::programmatic_capture_launch(&inputs.spec(), &output_path, args.timeout_seconds)
+            .await?;
 
     Ok(CaptureReport {
         success: true,
@@ -325,13 +345,28 @@ fn resolve_timing_options(
         // rate rather than passing an option that PIX documents as ineffective.
         (None, false) => None,
     };
+    let gpu_timings = args.include_gpu_timings.unwrap_or(preset_gpu_timings);
+    if !gpu_timings && args.include_gpu_memory == Some(true) {
+        return Err(anyhow::anyhow!(
+            "include_gpu_memory requires GPU timings; PIX excludes GPU memory usage when GPU \
+             timings are disabled"
+        ));
+    }
     let options = TimingCaptureOptions::new(
         args.duration_ms,
         sample_rate,
         cpu_samples,
         args.include_callstacks.unwrap_or(preset_callstacks),
-        args.include_gpu_timings.unwrap_or(preset_gpu_timings),
-    )?;
+        gpu_timings,
+    )?
+    .with_extended(TimingExtendedOptions {
+        gpu_memory: args.include_gpu_memory.unwrap_or(true),
+        file_io: args.file_io.unwrap_or(false),
+        page_faults: args.page_faults.unwrap_or(false),
+        virtual_alloc_events: args.virtual_alloc_events.unwrap_or(false),
+        heap_alloc_events: args.heap_alloc_events.unwrap_or(false),
+        minimal_instrumentation: args.minimal_instrumentation.unwrap_or(false),
+    });
     Ok((preset, options))
 }
 
@@ -345,7 +380,7 @@ pub async fn handle_pix_timing_capture(args: TimingCaptureArgs) -> Result<Timing
         message: result.message,
         output_path: result.output_path.to_string_lossy().to_string(),
         pixtool_output: result.stdout,
-        note: "Timing captures require administrator privileges. PixStorage.dll is not loaded by this server; inspect the resulting capture in PIX."
+        note: "Timing captures require administrator privileges. pix-mcp does not parse Timing Captures; query this file with PIX's own PixTimingCapturesMcp server (see pix_status companions) or open it in PIX."
             .to_string(),
         settings: TimingCaptureSettingsReport {
             preset,
@@ -354,6 +389,12 @@ pub async fn handle_pix_timing_capture(args: TimingCaptureArgs) -> Result<Timing
             cpu_samples: options.cpu_samples,
             callstacks: options.callstacks,
             gpu_timings: options.gpu_timings,
+            gpu_memory: options.extended.gpu_memory,
+            file_io: options.extended.file_io,
+            page_faults: options.extended.page_faults,
+            virtual_alloc_events: options.extended.virtual_alloc_events,
+            heap_alloc_events: options.extended.heap_alloc_events,
+            minimal_instrumentation: options.extended.minimal_instrumentation,
         },
     })
 }
@@ -412,9 +453,14 @@ pub async fn handle_pix_list_captures(args: ListCapturesArgs) -> Result<CaptureL
 }
 
 pub async fn handle_pix_open_capture(args: OpenCaptureArgs) -> Result<MessageReport> {
+    if args.capture_path.trim().is_empty() {
+        return Err(anyhow::anyhow!("capture_path must not be empty"));
+    }
     let capture_path = PathBuf::from(&args.capture_path);
-
-    if !capture_path.exists() {
+    // Resolve relative IDs against the capture directory, like every other
+    // capture-consuming tool, before checking existence.
+    let resolved = security::resolve_artifact_path(&capture_path, "Capture path")?;
+    if !resolved.is_file() {
         return Err(anyhow::anyhow!(
             "Capture file not found: {}. Use pix_list_captures to find captures.",
             capture_path.display()
@@ -448,17 +494,32 @@ mod tests {
         );
     }
 
+    fn timing_args() -> TimingCaptureArgs {
+        TimingCaptureArgs {
+            process_id: 42,
+            output_path: Some("capture.wpix".to_string()),
+            duration_ms: None,
+            preset: None,
+            sample_rate: None,
+            include_cpu_samples: None,
+            include_callstacks: None,
+            include_gpu_timings: None,
+            include_gpu_memory: None,
+            file_io: None,
+            page_faults: None,
+            virtual_alloc_events: None,
+            heap_alloc_events: None,
+            minimal_instrumentation: None,
+        }
+    }
+
     #[test]
     fn timing_presets_resolve_to_effective_documented_options() {
         let args = TimingCaptureArgs {
-            process_id: 42,
-            output_path: Some("capture.wpix".to_string()),
             duration_ms: Some(5_000),
             preset: Some(TimingCapturePreset::CpuDetailed),
-            sample_rate: None,
-            include_cpu_samples: None,
             include_callstacks: Some(false),
-            include_gpu_timings: None,
+            ..timing_args()
         };
         let (preset, options) = resolve_timing_options(&args).expect("resolve preset");
         assert!(matches!(preset, TimingCapturePreset::CpuDetailed));
@@ -472,14 +533,9 @@ mod tests {
     #[test]
     fn explicit_cpu_disable_drops_a_presets_implicit_sample_rate() {
         let args = TimingCaptureArgs {
-            process_id: 42,
-            output_path: Some("capture.wpix".to_string()),
-            duration_ms: None,
             preset: Some(TimingCapturePreset::CpuDetailed),
-            sample_rate: None,
             include_cpu_samples: Some(false),
-            include_callstacks: None,
-            include_gpu_timings: None,
+            ..timing_args()
         };
         let (_, options) = resolve_timing_options(&args).expect("resolve override");
         assert_eq!(options.effective_sample_rate(), None);
@@ -489,19 +545,44 @@ mod tests {
     #[test]
     fn timing_options_allow_low_overhead_trace_without_samples_or_gpu_timings() {
         let args = TimingCaptureArgs {
-            process_id: 42,
-            output_path: Some("capture.wpix".to_string()),
-            duration_ms: None,
-            preset: None,
-            sample_rate: None,
             include_cpu_samples: Some(false),
             include_callstacks: Some(false),
             include_gpu_timings: Some(false),
+            ..timing_args()
         };
         let (_, options) = resolve_timing_options(&args).expect("resolve low-overhead trace");
         assert!(!options.cpu_samples);
         assert!(!options.callstacks);
         assert!(!options.gpu_timings);
+        assert!(
+            !options.extended.gpu_memory,
+            "GPU memory follows GPU timings"
+        );
+    }
+
+    #[test]
+    fn pix_2612_timing_options_are_opt_in_and_consistent() {
+        let (_, defaults) = resolve_timing_options(&timing_args()).expect("defaults");
+        assert!(defaults.extended.gpu_memory);
+        assert!(!defaults.extended.file_io);
+
+        let args = TimingCaptureArgs {
+            include_gpu_memory: Some(false),
+            file_io: Some(true),
+            page_faults: Some(true),
+            ..timing_args()
+        };
+        let (_, options) = resolve_timing_options(&args).expect("extended options");
+        assert!(!options.extended.gpu_memory);
+        assert!(options.extended.file_io);
+        assert!(options.extended.page_faults);
+
+        let conflicting = TimingCaptureArgs {
+            include_gpu_timings: Some(false),
+            include_gpu_memory: Some(true),
+            ..timing_args()
+        };
+        assert!(resolve_timing_options(&conflicting).is_err());
     }
 
     #[tokio::test]

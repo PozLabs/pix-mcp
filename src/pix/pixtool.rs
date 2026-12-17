@@ -4,6 +4,7 @@
 //! that aren't available via the programmatic API.
 
 use std::cmp::Ordering;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Output, Stdio};
@@ -19,10 +20,12 @@ use tokio::sync::Semaphore;
 use crate::security;
 
 static PIXTOOL_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-static PIXTOOL_FOREGROUND_CONCURRENCY: Semaphore = Semaphore::const_new(2);
+static PIXTOOL_CAPTURE_CONCURRENCY: Semaphore = Semaphore::const_new(2);
+static PIXTOOL_ANALYSIS_CONCURRENCY: Semaphore = Semaphore::const_new(2);
+static PIXTOOL_PROBE_CONCURRENCY: Semaphore = Semaphore::const_new(2);
 static PIXTOOL_BACKGROUND_CONCURRENCY: Semaphore = Semaphore::const_new(4);
 
-const PIXTOOL_OPERATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(crate) const PIXTOOL_OPERATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const PIXTOOL_LAUNCH_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const PIXTOOL_TIMING_GRACE: Duration = Duration::from_secs(30);
 const PIXTOOL_PROGRAMMATIC_CAPTURE_DEFAULT_TIMEOUT_SECS: u32 = 10 * 60;
@@ -222,11 +225,67 @@ async fn join_output_reader(
 /// Wrapper for pixtool.exe operations
 pub struct PixTool;
 
+/// Additional Timing Capture data introduced in pixtool 2612.x. These switches
+/// only exist in kebab-case, so they are emitted only when they differ from
+/// PIX's defaults; captures with default settings keep working on 2603.x.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimingExtendedOptions {
+    /// GPU memory usage (`--no-gpu-memory` when false). Implied off without GPU timings.
+    pub gpu_memory: bool,
+    /// `--file-io`
+    pub file_io: bool,
+    /// `--page-faults`
+    pub page_faults: bool,
+    /// `--virtual-alloc-events`
+    pub virtual_alloc_events: bool,
+    /// `--heap-alloc-events`
+    pub heap_alloc_events: bool,
+    /// `--minimal-instrumentation` (requires Agility SDK 1.717 or newer)
+    pub minimal_instrumentation: bool,
+}
+
+impl Default for TimingExtendedOptions {
+    fn default() -> Self {
+        Self {
+            gpu_memory: true,
+            file_io: false,
+            page_faults: false,
+            virtual_alloc_events: false,
+            heap_alloc_events: false,
+            minimal_instrumentation: false,
+        }
+    }
+}
+
+impl TimingExtendedOptions {
+    fn command_arguments(&self, gpu_timings: bool) -> Vec<String> {
+        let mut arguments = Vec::new();
+        // --no-gpu-timings already excludes GPU memory usage.
+        if gpu_timings && !self.gpu_memory {
+            arguments.push("--no-gpu-memory".to_string());
+        }
+        for (enabled, switch) in [
+            (self.file_io, "--file-io"),
+            (self.page_faults, "--page-faults"),
+            (self.virtual_alloc_events, "--virtual-alloc-events"),
+            (self.heap_alloc_events, "--heap-alloc-events"),
+            (self.minimal_instrumentation, "--minimal-instrumentation"),
+        ] {
+            if enabled {
+                arguments.push(switch.to_string());
+            }
+        }
+        arguments
+    }
+}
+
 /// Validated options for PIX's `take-new-timing-capture` command.
 ///
 /// Boolean fields describe the effective capture contents. PIX expresses
-/// disabled streams as negative command-line switches (`--noCpuSamples`,
-/// `--noCallstacks`, and `--noGpuTimings`).
+/// disabled streams as negative command-line switches. The camelCase
+/// spellings (`--sampleRate`, `--noCpuSamples`, `--noCallstacks`,
+/// `--noGpuTimings`) are used because 2612.x still accepts them while older
+/// releases accept only those.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TimingCaptureOptions {
     pub duration_ms: u32,
@@ -236,6 +295,7 @@ pub struct TimingCaptureOptions {
     pub cpu_samples: bool,
     pub callstacks: bool,
     pub gpu_timings: bool,
+    pub extended: TimingExtendedOptions,
 }
 
 impl TimingCaptureOptions {
@@ -261,7 +321,18 @@ impl TimingCaptureOptions {
             cpu_samples,
             callstacks,
             gpu_timings,
+            extended: TimingExtendedOptions::default(),
         })
+    }
+
+    /// Attach 2612.x-only data options. GPU memory is part of the GPU timing
+    /// stream, so it is reported as disabled whenever GPU timings are.
+    pub fn with_extended(mut self, extended: TimingExtendedOptions) -> Self {
+        self.extended = TimingExtendedOptions {
+            gpu_memory: extended.gpu_memory && self.gpu_timings,
+            ..extended
+        };
+        self
     }
 
     pub fn effective_sample_rate(&self) -> Option<u32> {
@@ -283,6 +354,7 @@ impl TimingCaptureOptions {
         if !self.gpu_timings {
             arguments.push("--noGpuTimings".to_string());
         }
+        arguments.extend(self.extended.command_arguments(self.gpu_timings));
         arguments
     }
 }
@@ -358,19 +430,24 @@ pub(crate) fn push_value_option(cmd: &mut Command, option: &str, value: &str) ->
 /// 2603.25 before launching anything. Sending unsupported values and warning
 /// afterwards is unsafe: the target may already have started with the wrong
 /// configuration.
-fn validate_command_line_args(args: &[&str]) -> Result<Option<String>> {
+fn validate_command_line_args<S: AsRef<str>>(args: &[S]) -> Result<Option<String>> {
     if args.is_empty() {
         return Ok(None);
     }
 
     for value in args {
+        let value = value.as_ref();
         if value.is_empty() {
             return Err(anyhow!("Application arguments must not be empty"));
         }
         validate_raw_value("Application argument", value)?;
     }
 
-    let joined = args.join(" ");
+    let joined = args
+        .iter()
+        .map(AsRef::as_ref)
+        .collect::<Vec<&str>>()
+        .join(" ");
     if command_line_unsupported(&joined) {
         return Err(anyhow!(
             "pixtool 2603.25 cannot safely pass these application arguments via \
@@ -381,6 +458,101 @@ fn validate_command_line_args(args: &[&str]) -> Result<Option<String>> {
     }
 
     Ok(Some(joined))
+}
+
+const MAX_LAUNCH_ENVIRONMENT_VARIABLES: usize = 64;
+const MAX_LAUNCH_ENVIRONMENT_BYTES: usize = 32 * 1024;
+
+/// Validate environment variables passed through `launch --setenv`.
+///
+/// Values with spaces are rejected for the same reason as `--command-line`:
+/// pixtool re-tokenizes option values, so the target would otherwise start
+/// with a silently different environment.
+fn validate_launch_environment(env: &[(String, String)]) -> Result<Vec<String>> {
+    if env.len() > MAX_LAUNCH_ENVIRONMENT_VARIABLES {
+        return Err(anyhow!(
+            "At most {MAX_LAUNCH_ENVIRONMENT_VARIABLES} environment variables can be set"
+        ));
+    }
+    let mut assignments = Vec::with_capacity(env.len());
+    let mut total_bytes = 0usize;
+    for (name, value) in env {
+        if name.is_empty()
+            || name.contains('=')
+            || name
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(anyhow!(
+                "Environment variable names must be non-empty and contain no '=', whitespace, or \
+                 control characters: {name:?}"
+            ));
+        }
+        validate_raw_value("Environment variable name", name)?;
+        validate_raw_value("Environment variable value", value)?;
+        if value.contains(' ') {
+            return Err(anyhow!(
+                "pixtool cannot safely pass environment value {name}={value:?} via --setenv \
+                 because it contains a space"
+            ));
+        }
+        let assignment = format!("{name}={value}");
+        total_bytes = total_bytes.saturating_add(assignment.len());
+        if total_bytes > MAX_LAUNCH_ENVIRONMENT_BYTES {
+            return Err(anyhow!(
+                "Environment variables exceed the {MAX_LAUNCH_ENVIRONMENT_BYTES} byte limit"
+            ));
+        }
+        assignments.push(assignment);
+    }
+    Ok(assignments)
+}
+
+/// User-supplied description of an application launched under PIX.
+pub struct LaunchSpec<'a> {
+    pub exe_path: &'a Path,
+    pub args: &'a [String],
+    pub working_dir: Option<&'a Path>,
+    /// Environment variables for the target, passed with `launch --setenv`.
+    pub env: &'a [(String, String)],
+}
+
+/// A launch request that passed the security policy and pixtool syntax checks.
+struct ValidatedLaunch {
+    exe_path: PathBuf,
+    working_dir: Option<PathBuf>,
+    command_line: Option<String>,
+    environment: Vec<String>,
+}
+
+fn validate_launch(spec: &LaunchSpec<'_>) -> Result<ValidatedLaunch> {
+    security::ensure_user_launch_allowed()?;
+    Ok(ValidatedLaunch {
+        exe_path: validate_executable(spec.exe_path)?,
+        working_dir: validate_working_directory(spec.working_dir)?,
+        command_line: validate_command_line_args(spec.args)?,
+        environment: validate_launch_environment(spec.env)?,
+    })
+}
+
+/// Build `pixtool launch <exe> [flags] [--command-line] [--working-directory]
+/// [--setenv ...]`. Callers append the capture verbs.
+fn launch_command(pixtool: &Path, launch: &ValidatedLaunch, flags: &[&str]) -> Result<Command> {
+    let mut cmd = Command::new(pixtool);
+    cmd.arg("launch").arg(&launch.exe_path);
+    cmd.args(flags);
+    // Pass app args and working directory as quoted-value options *after*
+    // the exe, matching the form pixtool accepts (quotes around the value).
+    if let Some(command_line) = launch.command_line.as_deref() {
+        push_value_option(&mut cmd, "--command-line", command_line)?;
+    }
+    if let Some(dir) = launch.working_dir.as_deref() {
+        push_value_option(&mut cmd, "--working-directory", &dir.display().to_string())?;
+    }
+    for assignment in &launch.environment {
+        push_value_option(&mut cmd, "--setenv", assignment)?;
+    }
+    Ok(cmd)
 }
 
 fn path_is_blank(path: &Path) -> bool {
@@ -406,7 +578,7 @@ fn validate_working_directory(path: Option<&Path>) -> Result<Option<PathBuf>> {
     Ok(Some(path))
 }
 
-fn validate_capture_input(path: &Path) -> Result<PathBuf> {
+pub(crate) fn validate_capture_input(path: &Path) -> Result<PathBuf> {
     if !has_extension_ignore_ascii_case(path, "wpix") {
         return Err(anyhow!(
             "Capture path must have a .wpix extension: {}",
@@ -485,14 +657,14 @@ fn verify_new_capture_output(path: &Path) -> Result<()> {
 /// Owns a unique same-directory output while pixtool is running. The requested
 /// destination is never touched until the temporary capture has been validated,
 /// and `persist_noclobber` prevents concurrent requests from overwriting it.
-struct PendingCaptureOutput {
+pub(crate) struct PendingCaptureOutput {
     destination: PathBuf,
     _directory: TempDir,
     temporary: TempPath,
 }
 
 impl PendingCaptureOutput {
-    fn new(destination: &Path) -> Result<Self> {
+    pub(crate) fn new(destination: &Path) -> Result<Self> {
         let destination = validate_new_capture_output(destination)?;
         let parent = destination
             .parent()
@@ -516,11 +688,11 @@ impl PendingCaptureOutput {
         })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.temporary.as_ref()
     }
 
-    fn verify_and_persist(self) -> Result<PathBuf> {
+    pub(crate) fn verify_and_persist(self) -> Result<PathBuf> {
         verify_new_capture_output(&self.temporary)?;
         let destination = self.destination.clone();
         self.temporary
@@ -559,6 +731,31 @@ fn validate_duration(duration_ms: Option<u32>) -> Result<u32> {
     Ok(duration_ms)
 }
 
+/// Independent execution pools for foreground pixtool processes.
+///
+/// A programmatic capture can legitimately wait for up to 30 minutes. Keeping
+/// captures, capture replay, and short health probes in separate pools prevents
+/// long waits on one kind of work from starving the others.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PixtoolLane {
+    /// Launch/attach captures, which may wait for the target application.
+    Capture,
+    /// Capture replay and artifact export (`open-capture ...`).
+    Analysis,
+    /// Short read-only probes such as `--help`.
+    Probe,
+}
+
+impl PixtoolLane {
+    fn semaphore(self) -> &'static Semaphore {
+        match self {
+            Self::Capture => &PIXTOOL_CAPTURE_CONCURRENCY,
+            Self::Analysis => &PIXTOOL_ANALYSIS_CONCURRENCY,
+            Self::Probe => &PIXTOOL_PROBE_CONCURRENCY,
+        }
+    }
+}
+
 /// Run a pixtool command under the server-wide concurrency and timeout policy.
 ///
 /// This is public within the crate's PIX integration surface so analysis tools
@@ -566,31 +763,30 @@ fn validate_duration(duration_ms: Option<u32>) -> Result<u32> {
 /// asynchronous.
 pub async fn run_pixtool_command(
     command: Command,
+    lane: PixtoolLane,
     timeout_duration: Duration,
     operation: &str,
 ) -> Result<Output> {
-    run_pixtool_command_with_pid(command, timeout_duration, operation)
+    run_pixtool_command_with_pid(command, lane, timeout_duration, operation)
         .await
         .map(|(_, output)| output)
 }
 
 async fn run_pixtool_command_with_pid(
     mut command: Command,
+    lane: PixtoolLane,
     timeout_duration: Duration,
     operation: &str,
 ) -> Result<(u32, Output)> {
-    let _permit = tokio::time::timeout(
-        PIXTOOL_QUEUE_TIMEOUT,
-        PIXTOOL_FOREGROUND_CONCURRENCY.acquire(),
-    )
-    .await
-    .map_err(|_| {
-        anyhow!(
-            "{operation} waited {} seconds for a pixtool execution slot",
-            PIXTOOL_QUEUE_TIMEOUT.as_secs()
-        )
-    })?
-    .map_err(|_| anyhow!("pixtool concurrency limiter is closed"))?;
+    let _permit = tokio::time::timeout(PIXTOOL_QUEUE_TIMEOUT, lane.semaphore().acquire())
+        .await
+        .map_err(|_| {
+            anyhow!(
+                "{operation} waited {} seconds for a pixtool execution slot",
+                PIXTOOL_QUEUE_TIMEOUT.as_secs()
+            )
+        })?
+        .map_err(|_| anyhow!("pixtool concurrency limiter is closed"))?;
 
     command
         .stdin(Stdio::null())
@@ -777,6 +973,206 @@ pub fn check_developer_mode(stdout: &str, stderr: &str) -> Result<()> {
     Ok(())
 }
 
+/// How replay applies PIX's application-specific driver workarounds. Since
+/// 2612.x they are applied by default when the device/driver matches.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub enum DriverStateMode {
+    #[default]
+    Default,
+    /// `--disable-application-specific-driver-state`
+    Disable,
+    /// `--force-set-application-specific-driver-state`
+    Force,
+}
+
+/// Documented `open-capture` replay switches (pixtool 2612.15). They are
+/// mainly useful when a capture fails to replay (for example with GPU-VA
+/// dependent engines).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct ReplayOptions {
+    /// `--enable-recreate-at-gpuva`
+    pub recreate_at_gpuva: bool,
+    /// `--disable-gpu-plugins`
+    pub disable_gpu_plugins: bool,
+    /// `--use-replay-time-executeindirect-buffers`
+    pub replay_time_executeindirect_buffers: bool,
+    pub driver_state: DriverStateMode,
+}
+
+impl ReplayOptions {
+    fn flags(&self) -> Vec<&'static str> {
+        let mut flags = Vec::new();
+        if self.recreate_at_gpuva {
+            flags.push("--enable-recreate-at-gpuva");
+        }
+        if self.disable_gpu_plugins {
+            flags.push("--disable-gpu-plugins");
+        }
+        if self.replay_time_executeindirect_buffers {
+            flags.push("--use-replay-time-executeindirect-buffers");
+        }
+        match self.driver_state {
+            DriverStateMode::Default => {}
+            DriverStateMode::Disable => {
+                flags.push("--disable-application-specific-driver-state");
+            }
+            DriverStateMode::Force => {
+                flags.push("--force-set-application-specific-driver-state");
+            }
+        }
+        flags
+    }
+}
+
+/// Build `pixtool open-capture <capture> [replay options]`. Callers append the
+/// analysis verbs.
+pub fn open_capture_command(pixtool: &Path, capture: &Path, replay: &ReplayOptions) -> Command {
+    let mut command = Command::new(pixtool);
+    command.arg("open-capture").arg(capture);
+    command.args(replay.flags());
+    command
+}
+
+const TARGET_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(15);
+const TARGET_DISCOVERY_INTERVAL: Duration = Duration::from_millis(250);
+const MAX_PARENT_CHAIN_DEPTH: usize = 32;
+
+#[derive(Debug, Clone)]
+struct ProcessEntry {
+    pid: u32,
+    parent_pid: u32,
+    image: String,
+}
+
+#[cfg(windows)]
+fn process_snapshot() -> Option<Vec<ProcessEntry>> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+
+    unsafe {
+        let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut processes = Vec::new();
+        let mut next = Process32FirstW(snapshot, &mut entry);
+        while next.is_ok() {
+            let length = entry
+                .szExeFile
+                .iter()
+                .position(|&character| character == 0)
+                .unwrap_or(entry.szExeFile.len());
+            processes.push(ProcessEntry {
+                pid: entry.th32ProcessID,
+                parent_pid: entry.th32ParentProcessID,
+                image: String::from_utf16_lossy(&entry.szExeFile[..length]),
+            });
+            next = Process32NextW(snapshot, &mut entry);
+        }
+        let _ = CloseHandle(snapshot);
+        Some(processes)
+    }
+}
+
+#[cfg(not(windows))]
+fn process_snapshot() -> Option<Vec<ProcessEntry>> {
+    None
+}
+
+async fn process_snapshot_async() -> Option<Vec<ProcessEntry>> {
+    tokio::task::spawn_blocking(process_snapshot)
+        .await
+        .ok()
+        .flatten()
+}
+
+async fn process_ids_with_image(image: &str) -> Option<HashSet<u32>> {
+    if image.is_empty() {
+        return None;
+    }
+    let processes = process_snapshot_async().await?;
+    Some(
+        processes
+            .into_iter()
+            .filter(|process| process.image.eq_ignore_ascii_case(image))
+            .map(|process| process.pid)
+            .collect(),
+    )
+}
+
+/// Pick the application pixtool started: a new process with the target's
+/// image name, preferring a descendant of the launcher. Ambiguity yields
+/// `None` rather than a guess, because the PID is used for later attaches.
+fn select_launched_target(
+    processes: &[ProcessEntry],
+    launcher_pid: u32,
+    image: &str,
+    preexisting: &HashSet<u32>,
+) -> Option<u32> {
+    let parents: HashMap<u32, u32> = processes
+        .iter()
+        .map(|process| (process.pid, process.parent_pid))
+        .collect();
+    let is_descendant = |mut pid: u32| {
+        for _ in 0..MAX_PARENT_CHAIN_DEPTH {
+            let Some(&parent) = parents.get(&pid) else {
+                return false;
+            };
+            if parent == launcher_pid {
+                return true;
+            }
+            if parent == 0 || parent == pid {
+                return false;
+            }
+            pid = parent;
+        }
+        false
+    };
+
+    let candidates: Vec<u32> = processes
+        .iter()
+        .filter(|process| {
+            process.pid != launcher_pid
+                && process.image.eq_ignore_ascii_case(image)
+                && !preexisting.contains(&process.pid)
+        })
+        .map(|process| process.pid)
+        .collect();
+    let descendants: Vec<u32> = candidates
+        .iter()
+        .copied()
+        .filter(|&pid| is_descendant(pid))
+        .collect();
+    match (descendants.as_slice(), candidates.as_slice()) {
+        ([pid], _) => Some(*pid),
+        ([], [pid]) => Some(*pid),
+        _ => None,
+    }
+}
+
+async fn discover_launched_target(
+    launcher_pid: u32,
+    image: &str,
+    preexisting: HashSet<u32>,
+) -> Option<u32> {
+    let deadline = tokio::time::Instant::now() + TARGET_DISCOVERY_TIMEOUT;
+    loop {
+        if let Some(processes) = process_snapshot_async().await
+            && let Some(pid) = select_launched_target(&processes, launcher_pid, image, &preexisting)
+        {
+            return Some(pid);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(TARGET_DISCOVERY_INTERVAL).await;
+    }
+}
+
 impl PixTool {
     /// Find pixtool.exe in the PIX installation
     pub fn find() -> Result<PathBuf> {
@@ -839,82 +1235,73 @@ impl PixTool {
         }
 
         Err(anyhow!(
-            "Could not find pixtool.exe. \
-             Install PIX from Microsoft Store or set PIXTOOL_PATH environment variable."
+            "Could not find pixtool.exe. Install PIX from \
+             https://devblogs.microsoft.com/pix/download/ or set the PIXTOOL_PATH environment \
+             variable."
         ))
     }
 
-    /// Launch an application with PIX attached for GPU capture
-    pub async fn launch(
-        exe_path: &Path,
-        args: &[&str],
-        working_dir: Option<&Path>,
-    ) -> Result<LaunchResult> {
-        security::ensure_user_launch_allowed()?;
-        let exe_path = validate_executable(exe_path)?;
-        let working_dir = validate_working_directory(working_dir)?;
-        let command_line = validate_command_line_args(args)?;
+    /// Launch an application with PIX attached for GPU capture.
+    ///
+    /// The launched application (not the pixtool launcher) is located by
+    /// image name so callers can later run `attach <pid> take-capture` at a
+    /// moment of their choosing, e.g. after loading into gameplay.
+    pub async fn launch(spec: &LaunchSpec<'_>) -> Result<LaunchResult> {
+        let launch = validate_launch(spec)?;
         let pixtool = Self::find()?;
-
-        let mut cmd = Command::new(&pixtool);
-        cmd.arg("launch");
-        cmd.arg(&exe_path);
-
-        // Pass app args and working directory as quoted-value options *after*
-        // the exe, matching the form pixtool accepts (quotes around the value).
-        if let Some(command_line) = command_line.as_deref() {
-            push_value_option(&mut cmd, "--command-line", command_line)?;
-        }
-        if let Some(dir) = working_dir.as_deref() {
-            push_value_option(&mut cmd, "--working-directory", &dir.display().to_string())?;
-        }
+        let cmd = launch_command(&pixtool, &launch, &[])?;
+        let image_name = launch
+            .exe_path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let preexisting = process_ids_with_image(&image_name).await;
 
         tracing::info!("Launching a policy-approved executable via pixtool");
 
         let pid = spawn_background_pixtool(cmd, "pixtool launch").await?;
+        let target_process_id = match preexisting {
+            Some(preexisting) => discover_launched_target(pid, &image_name, preexisting).await,
+            None => None,
+        };
 
-        let message = format!(
-            "Launched {} under pixtool (pixtool PID: {} — this is the launcher process, not \
-             the game). Use pix_gpu_capture_launch for the next presented frame, or \
-             pix_programmatic_capture when the application triggers the exact region. PIX can \
-             only GPU-capture a process it launched itself, so attaching by PID to a \
-             separately-started game will fail.",
-            exe_path.display(),
-            pid
-        );
+        let message = match target_process_id {
+            Some(target) => format!(
+                "Launched {} under PIX (application PID: {target}; pixtool launcher PID: {pid}). \
+                 When the application reaches the frame of interest, call pix_gpu_capture with \
+                 process_id={target}. Use pix_programmatic_capture when the application itself \
+                 triggers the exact region.",
+                launch.exe_path.display()
+            ),
+            None => format!(
+                "Launched {} under pixtool (pixtool launcher PID: {pid}), but the application \
+                 process could not be identified within {} seconds. Use pix_gpu_capture_launch \
+                 for the next presented frame, or pix_programmatic_capture when the application \
+                 triggers the exact region.",
+                launch.exe_path.display(),
+                TARGET_DISCOVERY_TIMEOUT.as_secs()
+            ),
+        };
 
         Ok(LaunchResult {
             process_id: pid,
+            target_process_id,
             message,
         })
     }
 
     /// Launch an application with PIX and immediately start capturing
     pub async fn launch_and_capture(
-        exe_path: &Path,
-        args: &[&str],
+        spec: &LaunchSpec<'_>,
         capture_file: Option<&Path>,
-        working_dir: Option<&Path>,
     ) -> Result<LaunchResult> {
-        security::ensure_user_launch_allowed()?;
-        let exe_path = validate_executable(exe_path)?;
-        let working_dir = validate_working_directory(working_dir)?;
-        let command_line = validate_command_line_args(args)?;
+        let launch = validate_launch(spec)?;
+        let exe_path = launch.exe_path.clone();
         let mut pending_output = capture_file.map(PendingCaptureOutput::new).transpose()?;
         let pixtool = Self::find()?;
 
-        let mut cmd = Command::new(&pixtool);
-        cmd.arg("launch");
-        cmd.arg(&exe_path);
         // Begin capturing as soon as the app starts rendering.
-        cmd.arg("--captureFromStart");
-
-        if let Some(command_line) = command_line.as_deref() {
-            push_value_option(&mut cmd, "--command-line", command_line)?;
-        }
-        if let Some(dir) = working_dir.as_deref() {
-            push_value_option(&mut cmd, "--working-directory", &dir.display().to_string())?;
-        }
+        let mut cmd = launch_command(&pixtool, &launch, &["--captureFromStart"])?;
 
         // Acquire the frame, then optionally save it. --captureFromStart only
         // arms capture before the app runs; take-capture is what actually
@@ -940,6 +1327,7 @@ impl PixTool {
             Some(_) => {
                 let (pid, output) = run_pixtool_command_with_pid(
                     cmd,
+                    PixtoolLane::Capture,
                     PIXTOOL_OPERATION_TIMEOUT,
                     "pixtool launch-and-capture",
                 )
@@ -982,6 +1370,7 @@ impl PixTool {
 
         Ok(LaunchResult {
             process_id: pid,
+            target_process_id: None,
             message,
         })
     }
@@ -1038,8 +1427,13 @@ impl PixTool {
             .arg("take-capture")
             .arg("save-capture")
             .arg(pending_output.path());
-        let output =
-            run_pixtool_command(command, PIXTOOL_OPERATION_TIMEOUT, "pixtool GPU capture").await?;
+        let output = run_pixtool_command(
+            command,
+            PixtoolLane::Capture,
+            PIXTOOL_OPERATION_TIMEOUT,
+            "pixtool GPU capture",
+        )
+        .await?;
 
         if output.status.success() {
             let output_path = pending_output.verify_and_persist()?;
@@ -1056,8 +1450,9 @@ impl PixTool {
                 return Err(anyhow!(
                     "Cannot GPU-capture PID {}: the process was not launched under PIX \
                      (PIXTOOL17 - Process not launched for GPU Capture). PIX can only take a GPU \
-                     capture of a process that PIX itself launched. Use pix_gpu_capture_launch or \
-                     pix_capture_and_analyze to launch the app under PIX and capture in one step.\n\
+                     capture of a process that PIX itself launched. Use pix_launch and pass its \
+                     target_process_id here, or use pix_gpu_capture_launch / \
+                     pix_capture_and_analyze to launch and capture in one step.\n\
                      stdout: {}\nstderr: {}",
                     process_id,
                     security::sanitize_process_output(&stdout),
@@ -1075,34 +1470,18 @@ impl PixTool {
     /// Launch executable and capture, then save
     /// Uses: pixtool launch <exe> take-capture save-capture <file.wpix>
     pub async fn gpu_capture_launch(
-        exe_path: &Path,
-        args: &[&str],
+        spec: &LaunchSpec<'_>,
         output_path: &Path,
-        working_dir: Option<&Path>,
         frames: Option<u32>,
     ) -> Result<CaptureResult> {
-        security::ensure_user_launch_allowed()?;
-        let exe_path = validate_executable(exe_path)?;
-        let working_dir = validate_working_directory(working_dir)?;
+        let launch = validate_launch(spec)?;
         let pending_output = PendingCaptureOutput::new(output_path)?;
-        let command_line = validate_command_line_args(args)?;
         let frames = validate_frames(frames)?;
         let pixtool = Self::find()?;
 
         tracing::info!("Launching a policy-approved executable with GPU capture");
 
-        let mut cmd = Command::new(&pixtool);
-        cmd.arg("launch");
-        cmd.arg(&exe_path);
-
-        // App args / working directory as quoted-value options after the exe.
-        if let Some(command_line) = command_line.as_deref() {
-            push_value_option(&mut cmd, "--command-line", command_line)?;
-        }
-        if let Some(dir) = working_dir.as_deref() {
-            push_value_option(&mut cmd, "--working-directory", &dir.display().to_string())?;
-        }
-
+        let mut cmd = launch_command(&pixtool, &launch, &[])?;
         cmd.arg("take-capture");
         // Bound the capture to N frames so pixtool finishes promptly and tears
         // down the app it launched (matches working pixtool scripts:
@@ -1111,9 +1490,13 @@ impl PixTool {
         cmd.arg(format!("--frames={}", frames));
         cmd.arg("save-capture").arg(pending_output.path());
 
-        let output =
-            run_pixtool_command(cmd, PIXTOOL_OPERATION_TIMEOUT, "pixtool launch GPU capture")
-                .await?;
+        let output = run_pixtool_command(
+            cmd,
+            PixtoolLane::Capture,
+            PIXTOOL_OPERATION_TIMEOUT,
+            "pixtool launch GPU capture",
+        )
+        .await?;
 
         if output.status.success() {
             let output_path = pending_output.verify_and_persist()?;
@@ -1140,17 +1523,12 @@ impl PixTool {
     ///
     /// Uses: `pixtool launch <exe> programmatic-capture save-capture <file.wpix>`.
     pub async fn programmatic_capture_launch(
-        exe_path: &Path,
-        args: &[&str],
+        spec: &LaunchSpec<'_>,
         output_path: &Path,
-        working_dir: Option<&Path>,
         timeout_seconds: Option<u32>,
     ) -> Result<CaptureResult> {
-        security::ensure_user_launch_allowed()?;
-        let exe_path = validate_executable(exe_path)?;
-        let working_dir = validate_working_directory(working_dir)?;
+        let launch = validate_launch(spec)?;
         let pending_output = PendingCaptureOutput::new(output_path)?;
-        let command_line = validate_command_line_args(args)?;
         let timeout_seconds =
             timeout_seconds.unwrap_or(PIXTOOL_PROGRAMMATIC_CAPTURE_DEFAULT_TIMEOUT_SECS);
         if !(1..=PIXTOOL_PROGRAMMATIC_CAPTURE_MAX_TIMEOUT_SECS).contains(&timeout_seconds) {
@@ -1161,20 +1539,14 @@ impl PixTool {
         }
         let pixtool = Self::find()?;
 
-        let mut cmd = Command::new(&pixtool);
-        cmd.arg("launch").arg(&exe_path);
-        if let Some(command_line) = command_line.as_deref() {
-            push_value_option(&mut cmd, "--command-line", command_line)?;
-        }
-        if let Some(dir) = working_dir.as_deref() {
-            push_value_option(&mut cmd, "--working-directory", &dir.display().to_string())?;
-        }
+        let mut cmd = launch_command(&pixtool, &launch, &[])?;
         cmd.arg("programmatic-capture")
             .arg("save-capture")
             .arg(pending_output.path());
 
         let output = run_pixtool_command(
             cmd,
+            PixtoolLane::Capture,
             Duration::from_secs(u64::from(timeout_seconds)),
             "pixtool programmatic GPU capture",
         )
@@ -1225,7 +1597,13 @@ impl PixTool {
 
         let timeout_duration = Duration::from_millis(u64::from(options.duration_ms))
             .saturating_add(PIXTOOL_TIMING_GRACE);
-        let output = run_pixtool_command(cmd, timeout_duration, "pixtool timing capture").await?;
+        let output = run_pixtool_command(
+            cmd,
+            PixtoolLane::Capture,
+            timeout_duration,
+            "pixtool timing capture",
+        )
+        .await?;
 
         if output.status.success() {
             let output_path = pending_output.verify_and_persist()?;
@@ -1293,7 +1671,10 @@ impl PixTool {
 /// Result of launching an application
 #[derive(Debug, Clone)]
 pub struct LaunchResult {
+    /// PID of the pixtool launcher process.
     pub process_id: u32,
+    /// PID of the launched application, when it could be identified.
+    pub target_process_id: Option<u32>,
     pub message: String,
 }
 
@@ -1375,7 +1756,7 @@ mod tests {
     #[test]
     fn test_command_line_validation_rejects_unsupported_or_unsafe_values() {
         assert_eq!(
-            validate_command_line_args(&[]).expect("empty is valid"),
+            validate_command_line_args::<&str>(&[]).expect("empty is valid"),
             None
         );
         assert_eq!(
@@ -1386,6 +1767,90 @@ mod tests {
         assert!(validate_command_line_args(&["-windowed"]).is_err());
         assert!(validate_command_line_args(&["bad\"arg"]).is_err());
         assert!(validate_command_line_args(&["bad\narg"]).is_err());
+    }
+
+    #[test]
+    fn launch_environment_is_validated_before_launch() {
+        let env = vec![
+            ("UE_LOG".to_string(), "verbose".to_string()),
+            ("PATH_HINT".to_string(), "C:\\Game\\Bin".to_string()),
+        ];
+        assert_eq!(
+            validate_launch_environment(&env).expect("valid environment"),
+            ["UE_LOG=verbose", "PATH_HINT=C:\\Game\\Bin"]
+        );
+        for (name, value) in [
+            ("", "x"),
+            ("A=B", "x"),
+            ("A B", "x"),
+            ("A", "has space"),
+            ("A", "quote\""),
+            ("A", "line\nbreak"),
+        ] {
+            assert!(
+                validate_launch_environment(&[(name.to_string(), value.to_string())]).is_err(),
+                "accepted {name:?}={value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn launched_target_prefers_new_descendants_and_rejects_ambiguity() {
+        let process = |pid, parent_pid, image: &str| ProcessEntry {
+            pid,
+            parent_pid,
+            image: image.to_string(),
+        };
+        let processes = vec![
+            process(10, 1, "pixtool.exe"),
+            process(20, 10, "Game.exe"),
+            process(30, 1, "game.exe"),
+            process(40, 1, "game.exe"),
+        ];
+        let preexisting = HashSet::from([30]);
+        assert_eq!(
+            select_launched_target(&processes, 10, "game.exe", &preexisting),
+            Some(20)
+        );
+        // Without a descendant, a single new instance is accepted...
+        let unrelated = vec![process(10, 1, "pixtool.exe"), process(50, 7, "game.exe")];
+        assert_eq!(
+            select_launched_target(&unrelated, 10, "game.exe", &HashSet::new()),
+            Some(50)
+        );
+        // ...but several new instances are ambiguous.
+        assert_eq!(
+            select_launched_target(&processes, 99, "game.exe", &HashSet::new()),
+            None
+        );
+    }
+
+    #[test]
+    fn replay_options_map_to_documented_open_capture_switches() {
+        assert!(ReplayOptions::default().flags().is_empty());
+        let options = ReplayOptions {
+            recreate_at_gpuva: true,
+            disable_gpu_plugins: true,
+            replay_time_executeindirect_buffers: true,
+            driver_state: DriverStateMode::Disable,
+        };
+        assert_eq!(
+            options.flags(),
+            [
+                "--enable-recreate-at-gpuva",
+                "--disable-gpu-plugins",
+                "--use-replay-time-executeindirect-buffers",
+                "--disable-application-specific-driver-state"
+            ]
+        );
+        let forced = ReplayOptions {
+            driver_state: DriverStateMode::Force,
+            ..ReplayOptions::default()
+        };
+        assert_eq!(
+            forced.flags(),
+            ["--force-set-application-specific-driver-state"]
+        );
     }
 
     #[test]
@@ -1421,6 +1886,36 @@ mod tests {
         assert_eq!(
             gpu_only.command_arguments(),
             ["--duration=100", "--noCpuSamples", "--noCallstacks"]
+        );
+
+        // 2612.x-only switches appear only when they differ from PIX defaults.
+        let extended = gpu_only.clone().with_extended(TimingExtendedOptions {
+            gpu_memory: false,
+            file_io: true,
+            minimal_instrumentation: true,
+            ..TimingExtendedOptions::default()
+        });
+        assert_eq!(
+            extended.command_arguments(),
+            [
+                "--duration=100",
+                "--noCpuSamples",
+                "--noCallstacks",
+                "--no-gpu-memory",
+                "--file-io",
+                "--minimal-instrumentation"
+            ]
+        );
+        // --noGpuTimings already excludes GPU memory; no redundant switch.
+        let no_gpu = options.with_extended(TimingExtendedOptions {
+            gpu_memory: false,
+            ..TimingExtendedOptions::default()
+        });
+        assert!(!no_gpu.extended.gpu_memory);
+        assert!(
+            !no_gpu
+                .command_arguments()
+                .contains(&"--no-gpu-memory".to_string())
         );
     }
 

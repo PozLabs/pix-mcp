@@ -27,6 +27,7 @@ async fn main() -> Result<()> {
     // Fail closed on malformed path/privilege policy rather than discovering
     // it only after a client starts issuing tool calls.
     security::initialize()?;
+    tools::event_cache::sweep_stale_directories();
 
     // Serve the MCP protocol over stdio using the official rmcp SDK.
     let service = tools::create_server()?
@@ -36,7 +37,10 @@ async fn main() -> Result<()> {
             tracing::error!("Failed to start MCP server: {:?}", e);
         })?;
 
-    service.waiting().await?;
+    let result = service.waiting().await;
+    // Statics are never dropped, so remove cached replay exports explicitly.
+    tools::event_cache::clear();
+    result?;
 
     Ok(())
 }

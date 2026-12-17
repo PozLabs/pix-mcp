@@ -14,13 +14,15 @@ use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tempfile::{Builder as TempFileBuilder, TempDir, TempPath};
-use tokio::process::Command;
 
+use super::event_cache::{EventExportSpec, export_event_list};
+use super::event_query::{EventQuery, query_event_page, write_filtered_csv};
 use crate::pix::PixTool;
 #[cfg(test)]
 use crate::pix::pixtool::PROCESS_OUTPUT_TRUNCATION_MARKER;
 use crate::pix::pixtool::{
-    PROCESS_OUTPUT_DIAGNOSTIC_PREFIX, check_developer_mode, push_value_option, run_pixtool_command,
+    DriverStateMode, PROCESS_OUTPUT_DIAGNOSTIC_PREFIX, PixtoolLane, ReplayOptions,
+    check_developer_mode, open_capture_command, push_value_option, run_pixtool_command,
 };
 use crate::security;
 
@@ -44,11 +46,11 @@ impl ResponseFormat {
 }
 
 const EVENT_LIST_MAX_LIMIT: usize = 2000;
-const MAX_INLINE_EVENT_PAYLOAD_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_INLINE_EVENT_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_INLINE_ANALYSIS_PAYLOAD_BYTES: usize = 1024 * 1024;
 const MAX_ANALYZE_EVENTS_JSON_BYTES: usize = 512 * 1024;
 const MAX_ANALYZE_PREVIEW_ROW_BYTES: usize = 128 * 1024;
-const MAX_INLINE_PROCESS_OUTPUT_BYTES: usize = 32 * 1024;
+pub(super) const MAX_INLINE_PROCESS_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_FRAME_TEXT_FIELD_BYTES: usize = 64 * 1024;
 const MAX_FRAME_COLUMNS_JSON_BYTES: usize = 192 * 1024;
 const COUNTERS_MAX_LIMIT: usize = 2000;
@@ -56,7 +58,7 @@ const MAX_INLINE_COUNTERS_JSON_BYTES: usize = 768 * 1024;
 const MAX_COUNTER_NAME_BYTES: usize = 16 * 1024;
 const MAX_INLINE_DIAGNOSTICS_JSON_BYTES: usize = 192 * 1024;
 const SCREENSHOT_MAX_DIMENSION: u32 = 4096;
-const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub(super) const ANALYSIS_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const MAX_ANALYSIS_CSV_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_ANALYSIS_CSV_ROWS: usize = 250_000;
 const MAX_COUNTER_EXPORT_BYTES: u64 = 8 * 1024 * 1024;
@@ -100,7 +102,7 @@ fn require_capture_file(raw_path: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-async fn require_capture_file_async(raw_path: String) -> Result<PathBuf> {
+pub(super) async fn require_capture_file_async(raw_path: String) -> Result<PathBuf> {
     tokio::task::spawn_blocking(move || require_capture_file(&raw_path))
         .await
         .context("Capture validation task failed")?
@@ -246,9 +248,9 @@ fn validate_event_list_headers(headers: &StringRecord) -> Result<()> {
 }
 
 #[derive(Debug)]
-struct EventCsvSummary {
-    header: String,
-    total_events: usize,
+pub(super) struct EventCsvSummary {
+    pub header: String,
+    pub total_events: usize,
 }
 
 /// Validate and count a file-backed event list without retaining all rows.
@@ -328,7 +330,7 @@ async fn read_csv_file_async(path: PathBuf) -> Result<ParsedCsv> {
         .context("CSV parsing task failed")?
 }
 
-async fn inspect_event_csv_file_async(path: PathBuf) -> Result<EventCsvSummary> {
+pub(super) async fn inspect_event_csv_file_async(path: PathBuf) -> Result<EventCsvSummary> {
     tokio::task::spawn_blocking(move || inspect_event_csv_file(&path))
         .await
         .context("CSV validation task failed")?
@@ -337,7 +339,7 @@ async fn inspect_event_csv_file_async(path: PathBuf) -> Result<EventCsvSummary> 
 /// Serialize one logical CSV record back to a single string. Embedded newlines
 /// remain inside quoted fields; only the writer's final record terminator is
 /// removed.
-fn csv_record_to_string(record: &StringRecord) -> Result<String> {
+pub(super) fn csv_record_to_string(record: &StringRecord) -> Result<String> {
     let mut bytes = Vec::new();
     {
         let mut writer = WriterBuilder::new()
@@ -355,20 +357,12 @@ fn csv_record_to_string(record: &StringRecord) -> Result<String> {
     Ok(String::from_utf8(bytes)?)
 }
 
-struct EventPage {
-    header: String,
-    total_events: usize,
-    offset: usize,
-    rows: Vec<String>,
-    byte_limited: bool,
-}
-
 fn bounded_inline_header(header: String) -> Option<String> {
     let encoded_len = serde_json::to_vec(&header).ok()?.len();
     (encoded_len.saturating_add(1024) <= MAX_INLINE_EVENT_PAYLOAD_BYTES).then_some(header)
 }
 
-fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
+pub(super) fn truncate_utf8(input: &str, max_bytes: usize) -> (String, bool) {
     const MARKER: &str = "…[truncated]";
     if input.len() <= max_bytes {
         return (input.to_string(), false);
@@ -432,53 +426,10 @@ fn analyze_events_summary(parsed: &ParsedCsv) -> Result<Value> {
     Ok(events)
 }
 
-fn event_page(parsed: &ParsedCsv, requested_offset: usize, row_limit: usize) -> Result<EventPage> {
-    let header = csv_record_to_string(&parsed.headers)?;
-    // Reserve space for the report's field names/counts/message, then account
-    // for each JSON-escaped string exactly as serde will encode it.
-    let mut used_bytes = 1024usize
-        .checked_add(serde_json::to_vec(&header)?.len())
-        .ok_or_else(|| anyhow::anyhow!("Inline event-list size overflow"))?;
-    if used_bytes > MAX_INLINE_EVENT_PAYLOAD_BYTES {
-        return Err(anyhow::anyhow!(
-            "Event-list header is too large to return inline; pass output_path to save the CSV"
-        ));
-    }
-
-    let total_events = parsed.records.len();
-    let offset = requested_offset.min(total_events);
-    let mut rows = Vec::new();
-    let mut byte_limited = false;
-    for record in parsed.records.iter().skip(offset).take(row_limit) {
-        let row = csv_record_to_string(record)?;
-        let encoded_bytes = serde_json::to_vec(&row)?.len().saturating_add(1);
-        if used_bytes.saturating_add(encoded_bytes) > MAX_INLINE_EVENT_PAYLOAD_BYTES {
-            if rows.is_empty() {
-                return Err(anyhow::anyhow!(
-                    "Event-list row {} is too large to return inline; pass output_path to save the CSV",
-                    offset
-                ));
-            }
-            byte_limited = true;
-            break;
-        }
-        used_bytes += encoded_bytes;
-        rows.push(row);
-    }
-
-    Ok(EventPage {
-        header,
-        total_events,
-        offset,
-        rows,
-        byte_limited,
-    })
-}
-
 /// A fresh artifact path isolated inside a randomized private directory.
 /// Keeping the directory alive prevents another process from replacing the
 /// unlinked child path while pixtool is producing it.
-struct FreshArtifact {
+pub(super) struct FreshArtifact {
     _directory: TempDir,
     path: TempPath,
 }
@@ -568,7 +519,7 @@ fn persist_temp_path(
     })
 }
 
-async fn fresh_temp_path_async(
+pub(super) async fn fresh_temp_path_async(
     suffix: &'static str,
     destination: Option<PathBuf>,
 ) -> Result<FreshArtifact> {
@@ -577,7 +528,7 @@ async fn fresh_temp_path_async(
         .context("Temporary output preparation task failed")?
 }
 
-async fn persist_temp_path_async(
+pub(super) async fn persist_temp_path_async(
     artifact: FreshArtifact,
     destination: PathBuf,
     replace_existing: bool,
@@ -659,6 +610,65 @@ fn validate_screenshot_options(
 // Argument types
 // ---------------------------------------------------------------------------
 
+/// Capture-replay switches for `pixtool open-capture`. Leave unset unless a
+/// capture fails to replay or replays incorrectly.
+#[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayArgs {
+    /// Recreate heaps and buffers at their capture-time GPU virtual addresses
+    /// (`--enable-recreate-at-gpuva`). Try this for engines that store GPU VAs.
+    #[serde(default)]
+    pub recreate_at_gpuva: Option<bool>,
+    /// Do not load GPU plugins while the capture is open (`--disable-gpu-plugins`).
+    #[serde(default)]
+    pub disable_gpu_plugins: Option<bool>,
+    /// Use replay-time ExecuteIndirect argument buffers instead of
+    /// capture-time copies (`--use-replay-time-executeindirect-buffers`).
+    #[serde(default)]
+    pub replay_time_executeindirect_buffers: Option<bool>,
+    /// Application-specific driver workarounds during replay. PIX applies them
+    /// by default when the device/driver matches the capture; `disable` passes
+    /// `--disable-application-specific-driver-state` and `force` passes
+    /// `--force-set-application-specific-driver-state`.
+    #[serde(default)]
+    pub driver_state: Option<DriverStateArg>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DriverStateArg {
+    #[default]
+    Default,
+    Disable,
+    Force,
+}
+
+/// Resolve optional replay arguments to pixtool switches.
+pub(super) fn replay_options(args: Option<&ReplayArgs>) -> ReplayOptions {
+    let Some(args) = args else {
+        return ReplayOptions::default();
+    };
+    ReplayOptions {
+        recreate_at_gpuva: args.recreate_at_gpuva.unwrap_or(false),
+        disable_gpu_plugins: args.disable_gpu_plugins.unwrap_or(false),
+        replay_time_executeindirect_buffers: args
+            .replay_time_executeindirect_buffers
+            .unwrap_or(false),
+        driver_state: match args.driver_state.unwrap_or_default() {
+            DriverStateArg::Default => DriverStateMode::Default,
+            DriverStateArg::Disable => DriverStateMode::Disable,
+            DriverStateArg::Force => DriverStateMode::Force,
+        },
+    }
+}
+
+fn optional_pattern(value: Option<String>, label: &str) -> Result<Option<String>> {
+    match value {
+        Some(value) if value.trim().is_empty() => Err(anyhow::anyhow!("{label} must not be empty")),
+        value => Ok(value),
+    }
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ExportCountersArgs {
@@ -676,10 +686,13 @@ pub struct CompareCapturesArgs {
     pub capture_a: String,
     /// Path to the second capture file (comparison).
     pub capture_b: String,
-    /// Include all available counters in each event export. This can make
-    /// replay substantially slower; structural comparison does not require it.
+    /// Include GPU timing counters (`*Duration*`) in each event export so GPU
+    /// time can be aggregated. Structural comparison does not require it.
     #[serde(default)]
     pub include_counters: Option<bool>,
+    /// Capture-replay switches applied to both captures.
+    #[serde(default)]
+    pub replay: Option<ReplayArgs>,
     /// Maximum event rows retained from each capture for structural analysis.
     /// The full CSV is still counted, so truncation is reported explicitly.
     #[serde(default)]
@@ -703,6 +716,12 @@ pub struct AnalyzeCaptureArgs {
     /// `save-event-list --counters=<pattern>`.
     #[serde(default)]
     pub counter_pattern: Option<String>,
+    /// Capture-replay switches.
+    #[serde(default)]
+    pub replay: Option<ReplayArgs>,
+    /// Replay again instead of reusing a cached export of this capture.
+    #[serde(default)]
+    pub refresh: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -714,20 +733,49 @@ pub struct EventListArgs {
     /// path is returned instead of inlining rows (token-efficient for big lists).
     #[serde(default)]
     pub output_path: Option<String>,
-    /// Counter name pattern to include, e.g. "*" (all), "D3D*". Passed to
-    /// pixtool `save-event-list --counters=<pattern>`.
+    /// Counter name pattern to include, e.g. "*Duration*" (GPU timing), "*"
+    /// (all, slow), "D3D*". Passed to pixtool `save-event-list --counters=<pattern>`.
     #[serde(default)]
     pub counters: Option<String>,
+    /// Export only this queue (pixtool `--queue-name`), e.g. an async compute queue.
+    #[serde(default)]
+    pub queue_name: Option<String>,
+    /// Keep only events whose name contains this text (case-insensitive).
+    #[serde(default)]
+    pub name_contains: Option<String>,
+    /// Keep only events with Global ID >= this value.
+    #[serde(default)]
+    pub global_id_min: Option<u64>,
+    /// Keep only events with Global ID <= this value.
+    #[serde(default)]
+    pub global_id_max: Option<u64>,
+    /// Return only these columns (case-insensitive names) in addition to
+    /// Global ID, Queue ID, and Name. Strongly recommended with counters.
+    #[serde(default)]
+    pub columns: Option<Vec<String>>,
+    /// Order inline rows by this numeric column (for example a GPU duration
+    /// counter). Rows without a numeric value sort last.
+    #[serde(default)]
+    pub sort_by: Option<String>,
+    /// Sort descending (default true when sort_by is set).
+    #[serde(default)]
+    pub descending: Option<bool>,
     /// Inline detail level when no output_path is given.
     #[serde(default)]
     pub response_format: Option<ResponseFormat>,
-    /// Row offset for inline pagination (default 0).
+    /// Row offset into the matching events for inline pagination (default 0).
     #[serde(default)]
     pub offset: Option<usize>,
     /// Max rows to return inline (capped at 2000).
     #[serde(default)]
     #[schemars(range(min = 1, max = 2000))]
     pub limit: Option<usize>,
+    /// Capture-replay switches.
+    #[serde(default)]
+    pub replay: Option<ReplayArgs>,
+    /// Replay again instead of reusing a cached export of this capture.
+    #[serde(default)]
+    pub refresh: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -762,6 +810,9 @@ pub struct ScreenshotArgs {
     #[serde(default)]
     #[schemars(range(min = 1, max = 4096))]
     pub max_dimension: Option<u32>,
+    /// Capture-replay switches (only used by the save-resource path).
+    #[serde(default)]
+    pub replay: Option<ReplayArgs>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -769,6 +820,9 @@ pub struct ScreenshotArgs {
 pub struct CapturePathArgs {
     /// Path to the .wpix capture file.
     pub capture_path: String,
+    /// Capture-replay switches.
+    #[serde(default)]
+    pub replay: Option<ReplayArgs>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -783,6 +837,9 @@ pub struct ListCountersArgs {
     #[serde(default)]
     #[schemars(range(min = 1, max = 2000))]
     pub limit: Option<usize>,
+    /// Capture-replay switches.
+    #[serde(default)]
+    pub replay: Option<ReplayArgs>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -790,9 +847,27 @@ pub struct ListCountersArgs {
 pub struct AnalyzeFrameArgs {
     /// Path to the .wpix capture file.
     pub capture_path: String,
-    /// Include GPU timing counters so the most expensive events can be ranked.
+    /// Include GPU timing counters so the most expensive events can be ranked
+    /// (default true).
     #[serde(default)]
     pub include_counters: Option<bool>,
+    /// Counter pattern used for ranking (default "*Duration*", which selects
+    /// PIX's GPU duration counters without replaying every counter).
+    #[serde(default)]
+    pub counter_pattern: Option<String>,
+    /// Analyze only this queue (pixtool `--queue-name`).
+    #[serde(default)]
+    pub queue_name: Option<String>,
+    /// Number of top events and markers to return (default 10, maximum 50).
+    #[serde(default)]
+    #[schemars(range(min = 1, max = 50))]
+    pub top_n: Option<usize>,
+    /// Capture-replay switches.
+    #[serde(default)]
+    pub replay: Option<ReplayArgs>,
+    /// Replay again instead of reusing a cached export of this capture.
+    #[serde(default)]
+    pub refresh: Option<bool>,
 }
 
 // ---------------------------------------------------------------------------
@@ -934,8 +1009,13 @@ pub struct EventListReport {
     pub output_path: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
-    /// Total number of events in the capture.
+    /// Total number of events in the capture (or selected queue).
     pub total_events: usize,
+    /// Number of events matching name/Global ID filters, when filters are set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub matched_events: Option<usize>,
+    /// Whether the export was reused from an earlier replay of this capture.
+    pub cached: bool,
     /// Inline pagination: starting row offset.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub offset: Option<usize>,
@@ -1004,21 +1084,48 @@ pub struct RunAnalysisReport {
     pub full_output: String,
 }
 
+/// A ranked event from the frame summary.
+#[derive(Debug, Clone, Serialize, schemars::JsonSchema)]
+pub struct RankedEvent {
+    pub event: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub global_id: Option<String>,
+    pub kind: EventKind,
+    /// Value of `timing_column` for this event.
+    pub gpu_time: f64,
+}
+
 /// Heuristic, AI-oriented summary of a captured frame.
 #[derive(Debug, Serialize, schemars::JsonSchema)]
 pub struct FrameInsights {
     pub success: bool,
     pub capture_path: String,
     pub total_events: usize,
+    /// DrawInstanced / DrawIndexedInstanced calls.
     pub draw_calls: usize,
+    /// Dispatch / DispatchMesh / DispatchRays / DispatchGraph calls.
     pub dispatches: usize,
+    /// ExecuteIndirect calls (GPU-driven draws/dispatches are not expanded).
+    pub execute_indirect: usize,
     pub resource_barriers: usize,
+    /// OMSetRenderTargets / BeginRenderPass calls.
     pub render_target_changes: usize,
     pub copies: usize,
+    pub clears: usize,
+    /// Rows that look like PIX markers rather than API calls.
+    pub markers: usize,
     /// Event-list column headers (for reference).
     pub event_columns: Vec<String>,
-    /// Most expensive events by GPU time, if a timing column was available.
-    pub top_events: Vec<Value>,
+    /// Column used for GPU timing, when one was exported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing_column: Option<String>,
+    /// Most expensive API-call events (markers excluded) by GPU time.
+    pub top_events: Vec<RankedEvent>,
+    /// Most expensive markers. Marker time is inclusive of nested work, so
+    /// parents and children overlap.
+    pub top_markers: Vec<RankedEvent>,
+    /// Whether the event list was reused from an earlier replay.
+    pub cached: bool,
     /// Human-readable observations and caveats.
     pub notes: Vec<String>,
 }
@@ -1298,31 +1405,17 @@ async fn export_comparison_events(
     capture_path: PathBuf,
     max_events: usize,
     include_counters: bool,
+    replay: ReplayOptions,
 ) -> Result<ComparisonCsv> {
-    let csv = fresh_temp_path_async(".csv", None).await?;
-    let pixtool = PixTool::find()?;
-    let mut command = Command::new(pixtool);
-    command
-        .arg("open-capture")
-        .arg(&capture_path)
-        .arg("save-event-list")
-        .arg(csv.as_os_str());
-    if include_counters {
-        push_value_option(&mut command, "--counters", "*")?;
-    }
-    let output =
-        run_pixtool_command(command, ANALYSIS_TIMEOUT, "pixtool capture comparison").await?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    validate_artifact_command_output(
-        output.status.success(),
-        output.status.code(),
-        &stdout,
-        &stderr,
-        "capture comparison",
-    )?;
-    let csv_path = csv.to_path_buf();
-    tokio::task::spawn_blocking(move || read_comparison_csv(&csv_path, max_events))
+    let spec = EventExportSpec {
+        counters: include_counters.then(|| GPU_TIMING_COUNTER_PATTERN.to_string()),
+        queue_name: None,
+        replay,
+    };
+    let export = export_event_list(&capture_path, &spec, false, "capture comparison")
+        .await?
+        .export;
+    tokio::task::spawn_blocking(move || read_comparison_csv(export.path(), max_events))
         .await
         .context("Comparison event-list parsing task failed")?
 }
@@ -1384,17 +1477,31 @@ fn compare_columns(a: &StringRecord, b: &StringRecord) -> EventColumnComparison 
     }
 }
 
+/// Counter pattern that selects PIX's per-event GPU duration counters (for
+/// example "TOP to EOP Duration (ns)") without replaying every counter.
+pub(super) const GPU_TIMING_COUNTER_PATTERN: &str = "*Duration*";
+
+/// Recognized GPU duration columns, most preferred first. TOP-to-EOP measures
+/// the event itself; EOP-to-EOP includes waiting on preceding work. Timestamps
+/// such as "Execution Start Time" are deliberately not durations.
+const GPU_DURATION_COLUMNS: [&str; 4] = [
+    "top to eop duration",
+    "eop to eop duration",
+    "gpu duration",
+    "gpu time",
+];
+
 fn gpu_duration_column(headers: &StringRecord) -> Option<(usize, String)> {
-    headers.iter().enumerate().find_map(|(index, header)| {
-        let normalized = header.trim().to_ascii_lowercase();
-        let recognized = ["gpu duration", "gpu time"].iter().any(|base| {
-            normalized == *base
+    GPU_DURATION_COLUMNS.iter().find_map(|base| {
+        headers.iter().enumerate().find_map(|(index, header)| {
+            let normalized = header.trim().to_ascii_lowercase();
+            let recognized = normalized == *base
                 || normalized.strip_prefix(base).is_some_and(|suffix| {
                     let suffix = suffix.trim_start();
                     suffix.starts_with('(') || suffix.starts_with('[')
-                })
-        });
-        recognized.then(|| (index, header.trim().to_string()))
+                });
+            recognized.then(|| (index, header.trim().to_string()))
+        })
     })
 }
 
@@ -1616,6 +1723,7 @@ pub async fn handle_pix_compare_captures(args: CompareCapturesArgs) -> Result<Co
         ));
     }
     let include_counters = args.include_counters.unwrap_or(false);
+    let replay = replay_options(args.replay.as_ref());
 
     let (path_a, path_b) = tokio::try_join!(
         require_capture_file_async(args.capture_a.clone()),
@@ -1637,8 +1745,8 @@ pub async fn handle_pix_compare_captures(args: CompareCapturesArgs) -> Result<Co
         // Counter replay is deliberately serialized: replaying two captures on
         // the same GPU at once can contaminate measurements and monopolize the
         // complete pixtool foreground pool.
-        let counter_a = export_comparison_events(path_a.clone(), max_events, true).await;
-        let counter_b = export_comparison_events(path_b.clone(), max_events, true).await;
+        let counter_a = export_comparison_events(path_a.clone(), max_events, true, replay).await;
+        let counter_b = export_comparison_events(path_b.clone(), max_events, true, replay).await;
         match (counter_a, counter_b) {
             (Ok(events_a), Ok(events_b)) => (Ok(events_a), Ok(events_b), true),
             (counter_a, counter_b) => {
@@ -1659,16 +1767,16 @@ pub async fn handle_pix_compare_captures(args: CompareCapturesArgs) -> Result<Co
                         .to_string(),
                 );
                 let (events_a, events_b) = tokio::join!(
-                    export_comparison_events(path_a, max_events, false),
-                    export_comparison_events(path_b, max_events, false)
+                    export_comparison_events(path_a, max_events, false, replay),
+                    export_comparison_events(path_b, max_events, false, replay)
                 );
                 (events_a, events_b, false)
             }
         }
     } else {
         let (events_a, events_b) = tokio::join!(
-            export_comparison_events(path_a, max_events, false),
-            export_comparison_events(path_b, max_events, false)
+            export_comparison_events(path_a, max_events, false, replay),
+            export_comparison_events(path_b, max_events, false, replay)
         );
         (events_a, events_b, false)
     };
@@ -1690,7 +1798,7 @@ pub async fn handle_pix_compare_captures(args: CompareCapturesArgs) -> Result<Co
                     }
                     if include_counters && counters_available && gpu_timing.is_none() {
                         warnings.push(
-                            "Counters were exported, but no timing aggregate is reported: a complete event set and the same recognized numeric GPU Duration/GPU Time column are required."
+                            "Counters were exported, but no timing aggregate is reported: a complete event set and the same recognized numeric GPU duration column (for example TOP to EOP Duration) are required."
                                 .to_string(),
                         );
                     } else if include_counters && !counters_available {
@@ -1763,41 +1871,23 @@ pub async fn handle_pix_analyze_capture(args: AnalyzeCaptureArgs) -> Result<Anal
         return Err(anyhow::anyhow!("counter_pattern must not be empty"));
     }
 
-    let event_csv = fresh_temp_path_async(".csv", None).await?;
-
-    let pixtool = PixTool::find()?;
-    let mut cmd = Command::new(&pixtool);
-    cmd.arg("open-capture").arg(&path);
-    cmd.arg("save-event-list").arg(event_csv.as_os_str());
-    if include_counters {
-        push_value_option(&mut cmd, "--counters", counter_pattern)?;
-    }
-
-    let output = run_pixtool_command(cmd, ANALYSIS_TIMEOUT, "pixtool capture analysis").await?;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    validate_artifact_command_output(
-        output.status.success(),
-        output.status.code(),
-        &stdout,
-        &stderr,
+    let spec = EventExportSpec {
+        counters: include_counters.then(|| counter_pattern.to_string()),
+        queue_name: None,
+        replay: replay_options(args.replay.as_ref()),
+    };
+    let outcome = export_event_list(
+        &path,
+        &spec,
+        args.refresh.unwrap_or(false),
         "capture analysis",
-    )?;
-    let parsed = read_csv_file_async(event_csv.to_path_buf())
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "Failed to extract a valid event list: {}\nstdout: {}\nstderr: {}",
-                error,
-                public_process_output(&stdout),
-                public_process_output(&stderr)
-            )
-        })?;
+    )
+    .await?;
+    let pixtool_output = outcome.export.pixtool_output.clone();
+    let parsed = read_csv_file_async(outcome.export.path().to_path_buf()).await?;
     let events = analyze_events_summary(&parsed)?;
 
     let metadata = std::fs::metadata(&path)?;
-    let public_stdout = public_process_output(&stdout);
-    let (pixtool_output, _) = truncate_utf8(&public_stdout, MAX_INLINE_PROCESS_OUTPUT_BYTES);
     let report = AnalyzeReport {
         // PIX's documented spurious -1 status is accepted only when the CSV is
         // valid and the process emitted no explicit failure diagnostics.
@@ -1827,56 +1917,68 @@ pub async fn handle_pix_get_event_list(args: EventListArgs) -> Result<EventListR
     let limit = event_list_limit(args.limit, format)?;
 
     let user_output = event_output_path(args.output_path.as_deref())?;
-    let csv_path = fresh_temp_path_async(".csv", user_output.clone()).await?;
-
-    let pixtool = PixTool::find()?;
-    let mut cmd = Command::new(&pixtool);
-    cmd.arg("open-capture").arg(&capture_path);
-    cmd.arg("save-event-list").arg(csv_path.as_os_str());
-    if let Some(pattern) = args.counters.as_deref() {
-        if pattern.trim().is_empty() {
-            return Err(anyhow::anyhow!("counters must not be empty"));
-        }
-        push_value_option(&mut cmd, "--counters", pattern)?;
+    let query = EventQuery {
+        name_contains: args.name_contains,
+        global_id_min: args.global_id_min,
+        global_id_max: args.global_id_max,
+        columns: args.columns,
+        descending: args.descending.unwrap_or(true),
+        sort_by: args.sort_by,
+    };
+    query.validate()?;
+    if user_output.is_some() && query.sort_by.is_some() {
+        return Err(anyhow::anyhow!(
+            "sort_by is only supported for inline pages; omit it when passing output_path"
+        ));
     }
-
-    let output = run_pixtool_command(cmd, ANALYSIS_TIMEOUT, "pixtool event-list export").await?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    validate_artifact_command_output(
-        output.status.success(),
-        output.status.code(),
-        &stdout,
-        &stderr,
+    let spec = EventExportSpec {
+        counters: optional_pattern(args.counters, "counters")?,
+        queue_name: optional_pattern(args.queue_name, "queue_name")?,
+        replay: replay_options(args.replay.as_ref()),
+    };
+    let filtered = !query.is_identity();
+    let outcome = export_event_list(
+        &capture_path,
+        &spec,
+        args.refresh.unwrap_or(false),
         "event-list export",
-    )?;
+    )
+    .await?;
+    let export = outcome.export;
 
-    // A requested file is validated and counted as a stream. This preserves
-    // the complete export without retaining every record in memory.
+    // A requested file is written from the validated export: copied as-is, or
+    // streamed through the filters/projection without materializing rows.
     if let Some(output_path) = user_output {
-        let summary = inspect_event_csv_file_async(csv_path.to_path_buf())
-            .await
-            .map_err(|error| {
-                anyhow::anyhow!(
-                    "Failed to generate a valid event list: {}\nstdout: {}\nstderr: {}",
-                    error,
-                    public_process_output(&stdout),
-                    public_process_output(&stderr)
-                )
-            })?;
-        persist_temp_path_async(csv_path, output_path.clone(), true).await?;
-        let header = bounded_inline_header(summary.header);
+        let staged = fresh_temp_path_async(".csv", Some(output_path.clone())).await?;
+        let source = export.clone();
+        let staged_path = staged.to_path_buf();
+        let filter = query.clone();
+        let matched = tokio::task::spawn_blocking(move || -> Result<Option<usize>> {
+            if filter.is_identity() {
+                std::fs::copy(source.path(), &staged_path)?;
+                Ok(None)
+            } else {
+                write_filtered_csv(source.path(), &filter, &staged_path).map(Some)
+            }
+        })
+        .await
+        .context("Event-list file output task failed")??;
+        persist_temp_path_async(staged, output_path.clone(), true).await?;
+        let header = if filtered {
+            None
+        } else {
+            bounded_inline_header(export.header.clone())
+        };
         return Ok(EventListReport {
             success: true,
             output_path: Some(output_path.to_string_lossy().to_string()),
-            message: Some(if header.is_some() {
-                "Full event list saved to CSV".to_string()
-            } else {
-                "Full event list saved to CSV; oversized header omitted from the inline report"
-                    .to_string()
+            message: Some(match matched {
+                Some(matched) => format!("Saved {matched} matching events to CSV"),
+                None => "Full event list saved to CSV".to_string(),
             }),
-            total_events: summary.total_events,
+            total_events: export.total_events,
+            matched_events: matched,
+            cached: outcome.cached,
             offset: None,
             returned: None,
             truncated: None,
@@ -1886,32 +1988,27 @@ pub async fn handle_pix_get_event_list(args: EventListArgs) -> Result<EventListR
         });
     }
 
-    // Inline responses remain bounded and materialize only up to the parser's
-    // documented safety limit before returning a page.
-    let parsed = read_csv_file_async(csv_path.to_path_buf())
-        .await
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "Failed to generate a valid event list: {}\nstdout: {}\nstderr: {}",
-                error,
-                public_process_output(&stdout),
-                public_process_output(&stderr)
-            )
-        })?;
-    let page = event_page(&parsed, args.offset.unwrap_or(0), limit)?;
+    let offset = args.offset.unwrap_or(0);
+    let source = export.clone();
+    let page =
+        tokio::task::spawn_blocking(move || query_event_page(source.path(), &query, offset, limit))
+            .await
+            .context("Event-list query task failed")??;
     let returned = page.rows.len();
     let end = page.offset + returned;
-    let truncated = end < page.total_events;
+    let truncated = end < page.matched_events;
 
     Ok(EventListReport {
         success: true,
         output_path: None,
         message: if truncated {
             Some(format!(
-                "Showing rows {}..{} of {}{}. Pass offset={} for the next page, or output_path to save the full CSV.",
+                "Showing rows {}..{} of {}{}{}. Pass offset={} for the next page (served from the \
+                 replay cache), or output_path to save the CSV.",
                 page.offset,
                 end,
-                page.total_events,
+                page.matched_events,
+                if filtered { " matching events" } else { "" },
                 if page.byte_limited {
                     " (inline byte limit reached)"
                 } else {
@@ -1923,6 +2020,8 @@ pub async fn handle_pix_get_event_list(args: EventListArgs) -> Result<EventListR
             None
         },
         total_events: page.total_events,
+        matched_events: filtered.then_some(page.matched_events),
+        cached: outcome.cached,
         offset: Some(page.offset),
         returned: Some(returned),
         truncated: Some(truncated),
@@ -1949,6 +2048,7 @@ pub struct ScreenshotRequest {
     /// Whether an existing destination may be replaced. Direct screenshot
     /// requests opt in; derived workflow screenshots use no-clobber semantics.
     pub replace_existing: bool,
+    pub replay: ReplayOptions,
 }
 
 pub async fn handle_pix_get_screenshot(req: ScreenshotRequest) -> Result<ScreenshotResult> {
@@ -1962,6 +2062,7 @@ pub async fn handle_pix_get_screenshot(req: ScreenshotRequest) -> Result<Screens
         embed_image,
         max_dimension,
         replace_existing,
+        replay,
     } = req;
 
     let capture_file = require_capture_file_async(capture_path.clone()).await?;
@@ -1988,8 +2089,7 @@ pub async fn handle_pix_get_screenshot(req: ScreenshotRequest) -> Result<Screens
     let temp_output = fresh_temp_path_async(".png", Some(output_file.clone())).await?;
 
     let pixtool = PixTool::find()?;
-    let mut cmd = Command::new(&pixtool);
-    cmd.arg("open-capture").arg(&capture_file);
+    let mut cmd = open_capture_command(&pixtool, &capture_file, &replay);
 
     // Two documented paths:
     //  - `save-screenshot <png>`: the screenshot recorded when the capture was
@@ -2017,7 +2117,13 @@ pub async fn handle_pix_get_screenshot(req: ScreenshotRequest) -> Result<Screens
         cmd.arg("save-screenshot").arg(temp_output.as_os_str());
     }
 
-    let output = run_pixtool_command(cmd, ANALYSIS_TIMEOUT, "pixtool screenshot export").await?;
+    let output = run_pixtool_command(
+        cmd,
+        PixtoolLane::Analysis,
+        ANALYSIS_TIMEOUT,
+        "pixtool screenshot export",
+    )
+    .await?;
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2109,7 +2215,7 @@ fn encode_thumbnail_image(img: image::DynamicImage, max_dim: u32) -> Result<Stri
 // Counters / debug-layer analysis
 // ---------------------------------------------------------------------------
 
-fn validate_artifact_command_output(
+pub(super) fn validate_artifact_command_output(
     process_success: bool,
     exit_code: Option<i32>,
     stdout: &str,
@@ -2283,7 +2389,7 @@ fn combined_process_output(stdout: &str, stderr: &str) -> String {
     }
 }
 
-fn public_process_output(output: &str) -> String {
+pub(super) fn public_process_output(output: &str) -> String {
     crate::security::sanitize_process_output(output)
 }
 
@@ -2310,12 +2416,19 @@ pub async fn handle_pix_list_counters(args: ListCountersArgs) -> Result<Counters
     }
 
     let pixtool = PixTool::find()?;
-    let mut command = Command::new(&pixtool);
-    command
-        .arg("open-capture")
-        .arg(&capture_path)
-        .arg("list-counters");
-    let output = run_pixtool_command(command, ANALYSIS_TIMEOUT, "pixtool counter listing").await?;
+    let mut command = open_capture_command(
+        &pixtool,
+        &capture_path,
+        &replay_options(args.replay.as_ref()),
+    );
+    command.arg("list-counters");
+    let output = run_pixtool_command(
+        command,
+        PixtoolLane::Analysis,
+        ANALYSIS_TIMEOUT,
+        "pixtool counter listing",
+    )
+    .await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2405,13 +2518,19 @@ pub async fn handle_pix_run_analysis(args: CapturePathArgs) -> Result<RunAnalysi
     let capture_path = require_capture_file_async(args.capture_path.clone()).await?;
 
     let pixtool = PixTool::find()?;
-    let mut command = Command::new(&pixtool);
-    command
-        .arg("open-capture")
-        .arg(&capture_path)
-        .arg("run-debug-layer");
-    let output =
-        run_pixtool_command(command, ANALYSIS_TIMEOUT, "pixtool debug-layer playback").await?;
+    let mut command = open_capture_command(
+        &pixtool,
+        &capture_path,
+        &replay_options(args.replay.as_ref()),
+    );
+    command.arg("run-debug-layer");
+    let output = run_pixtool_command(
+        command,
+        PixtoolLane::Analysis,
+        ANALYSIS_TIMEOUT,
+        "pixtool debug-layer playback",
+    )
+    .await?;
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2479,8 +2598,157 @@ pub async fn handle_pix_run_analysis(args: CapturePathArgs) -> Result<RunAnalysi
 // Frame insights (heuristic, AI-oriented)
 // ---------------------------------------------------------------------------
 
+const DEFAULT_FRAME_TOP_N: usize = 10;
+const MAX_FRAME_TOP_N: usize = 50;
+
+/// Inputs for the frame summary shared by `pix_analyze_frame` and
+/// `pix_capture_and_analyze`.
+pub struct FrameAnalysisOptions {
+    pub include_counters: bool,
+    pub counter_pattern: Option<String>,
+    pub queue_name: Option<String>,
+    pub top_n: usize,
+    pub replay: ReplayOptions,
+    pub refresh: bool,
+}
+
+impl Default for FrameAnalysisOptions {
+    fn default() -> Self {
+        Self {
+            include_counters: true,
+            counter_pattern: None,
+            queue_name: None,
+            top_n: DEFAULT_FRAME_TOP_N,
+            replay: ReplayOptions::default(),
+            refresh: false,
+        }
+    }
+}
+
 pub async fn handle_pix_analyze_frame(args: AnalyzeFrameArgs) -> Result<FrameInsights> {
-    analyze_frame_insights(&args.capture_path, args.include_counters.unwrap_or(true)).await
+    let top_n = args.top_n.unwrap_or(DEFAULT_FRAME_TOP_N);
+    if !(1..=MAX_FRAME_TOP_N).contains(&top_n) {
+        return Err(anyhow::anyhow!(
+            "top_n must be between 1 and {MAX_FRAME_TOP_N}"
+        ));
+    }
+    analyze_frame_insights(
+        &args.capture_path,
+        FrameAnalysisOptions {
+            include_counters: args.include_counters.unwrap_or(true),
+            counter_pattern: args.counter_pattern,
+            queue_name: args.queue_name,
+            top_n,
+            replay: replay_options(args.replay.as_ref()),
+            refresh: args.refresh.unwrap_or(false),
+        },
+    )
+    .await
+}
+
+/// Coarse classification of an event-list row by its D3D12 API name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    Draw,
+    Dispatch,
+    ExecuteIndirect,
+    Barrier,
+    RenderTarget,
+    Copy,
+    Clear,
+    /// Another recognized API call.
+    OtherApi,
+    /// A PIX marker (or a name that is not a recognizable API call).
+    Marker,
+}
+
+/// Prefixes of D3D12 command-list/queue methods that may appear without an
+/// argument list. Anything else that is not call-shaped is treated as a marker.
+const API_NAME_PREFIXES: &[&str] = &[
+    "Set",
+    "IASet",
+    "OMSet",
+    "RSSet",
+    "SOSet",
+    "BeginQuery",
+    "EndQuery",
+    "BeginRenderPass",
+    "EndRenderPass",
+    "BeginEvent",
+    "EndEvent",
+    "ExecuteCommandLists",
+    "ExecuteMetaCommand",
+    "InitializeMetaCommand",
+    "Resolve",
+    "Copy",
+    "Clear",
+    "Discard",
+    "BuildRaytracing",
+    "EmitRaytracing",
+    "Present",
+    "Signal",
+    "Wait",
+    "WriteBufferImmediate",
+    "AtomicCopy",
+    "UpdateTileMappings",
+];
+
+fn classify_event_name(name: &str) -> EventKind {
+    let name = name.trim();
+    let token_end = name
+        .find(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .unwrap_or(name.len());
+    let token = &name[..token_end];
+    let rest = name[token_end..].trim_start();
+    // API calls are rendered as `Method(args...)` or a bare method name;
+    // free-form marker text ("Base Pass", "Lights: 3") is neither.
+    if token.is_empty() || !(rest.is_empty() || rest.starts_with('(')) {
+        return EventKind::Marker;
+    }
+    match token {
+        "DrawInstanced" | "DrawIndexedInstanced" => EventKind::Draw,
+        "Dispatch" | "DispatchMesh" | "DispatchRays" | "DispatchGraph" => EventKind::Dispatch,
+        "ExecuteIndirect" => EventKind::ExecuteIndirect,
+        "ResourceBarrier" | "Barrier" => EventKind::Barrier,
+        "OMSetRenderTargets" | "BeginRenderPass" => EventKind::RenderTarget,
+        "CopyResource"
+        | "CopyBufferRegion"
+        | "CopyTextureRegion"
+        | "CopyTiles"
+        | "CopyRaytracingAccelerationStructure"
+        | "ResolveSubresource"
+        | "ResolveSubresourceRegion" => EventKind::Copy,
+        "ClearRenderTargetView"
+        | "ClearDepthStencilView"
+        | "ClearUnorderedAccessViewFloat"
+        | "ClearUnorderedAccessViewUint" => EventKind::Clear,
+        _ if rest.starts_with('(') => EventKind::OtherApi,
+        _ if API_NAME_PREFIXES
+            .iter()
+            .any(|prefix| token.starts_with(prefix)) =>
+        {
+            EventKind::OtherApi
+        }
+        _ => EventKind::Marker,
+    }
+}
+
+/// Keep the `limit` largest events, ordered by descending GPU time.
+fn push_ranked(ranked: &mut Vec<RankedEvent>, event: RankedEvent, limit: usize) {
+    if ranked.len() >= limit
+        && ranked
+            .last()
+            .is_some_and(|smallest| smallest.gpu_time >= event.gpu_time)
+    {
+        return;
+    }
+    let position = ranked
+        .iter()
+        .position(|existing| existing.gpu_time < event.gpu_time)
+        .unwrap_or(ranked.len());
+    ranked.insert(position, event);
+    ranked.truncate(limit);
 }
 
 fn bounded_frame_columns(headers: &StringRecord) -> Result<(Vec<String>, bool)> {
@@ -2532,7 +2800,7 @@ fn fit_frame_insights_payload(mut report: FrameInsights) -> Result<FrameInsights
             );
             note_added = true;
         }
-        if report.top_events.pop().is_some() {
+        if report.top_markers.pop().is_some() || report.top_events.pop().is_some() {
             continue;
         }
         if report.event_columns.pop().is_some() {
@@ -2545,9 +2813,14 @@ fn fit_frame_insights_payload(mut report: FrameInsights) -> Result<FrameInsights
     }
 }
 
-/// Run pixtool to extract the event list and compute heuristic frame insights.
+/// Compute heuristic frame insights from an exported event list.
 /// Shared by `pix_analyze_frame` and `pix_capture_and_analyze`.
-fn frame_insights_from_csv(capture_path: &str, parsed: ParsedCsv) -> Result<FrameInsights> {
+fn frame_insights_from_csv(
+    capture_path: &str,
+    parsed: ParsedCsv,
+    top_n: usize,
+    cached: bool,
+) -> Result<FrameInsights> {
     let headers = &parsed.headers;
     let (columns, columns_truncated) = bounded_frame_columns(headers)?;
     // Locate an event-name column and a GPU-timing column heuristically.
@@ -2565,30 +2838,15 @@ fn frame_insights_from_csv(capture_path: &str, parsed: ParsedCsv) -> Result<Fram
                 column.contains("name") && !column.contains("id")
             })
         });
-    // Only label values as GPU time when the column explicitly says GPU. A
-    // generic/CPU "Duration" column is not a safe fallback.
-    let time_col = ["gpu duration", "gpu time"]
-        .iter()
-        .find_map(|expected| {
-            headers
-                .iter()
-                .position(|column| column.trim().eq_ignore_ascii_case(expected))
-        })
-        .or_else(|| {
-            headers.iter().position(|column| {
-                let (column, _) = truncate_utf8(column, MAX_FRAME_TEXT_FIELD_BYTES);
-                let column = column.to_ascii_lowercase();
-                column.contains("gpu") && (column.contains("time") || column.contains("duration"))
-            })
-        });
+    // Only label values as GPU time for recognized GPU duration columns.
+    // Timestamps and generic/CPU "Duration" columns are not safe fallbacks.
+    let time_col = gpu_duration_column(headers);
+    let global_id_col = event_column(headers, "Global ID").ok();
 
     let mut total = 0usize;
-    let mut draws = 0usize;
-    let mut dispatches = 0usize;
-    let mut barriers = 0usize;
-    let mut rt_changes = 0usize;
-    let mut copies = 0usize;
-    let mut timed: Vec<(String, f64)> = Vec::new();
+    let mut counts = HashMap::<EventKind, usize>::new();
+    let mut top_events = Vec::new();
+    let mut top_markers = Vec::new();
     let mut event_names_truncated = false;
 
     for record in parsed.records {
@@ -2601,42 +2859,33 @@ fn frame_insights_from_csv(capture_path: &str, parsed: ParsedCsv) -> Result<Fram
             None => bounded_record_summary(&record),
         };
         event_names_truncated |= name_was_truncated;
-        let hay = name.to_ascii_lowercase();
+        let kind = classify_event_name(&name);
+        *counts.entry(kind).or_default() += 1;
 
-        if hay.contains("draw") {
-            draws += 1;
-        }
-        if hay.contains("dispatch") {
-            dispatches += 1;
-        }
-        if hay.contains("barrier") {
-            barriers += 1;
-        }
-        if hay.contains("setrendertarget") || hay.contains("omsetrendertargets") {
-            rt_changes += 1;
-        }
-        if hay.contains("copy") {
-            copies += 1;
-        }
-
-        if let Some(ti) = time_col
-            && let Some(v) = record.get(ti)
+        if let Some((ti, _)) = &time_col
+            && let Some(v) = record.get(*ti)
             && let Ok(t) = v.trim().parse::<f64>()
             && t.is_finite()
         {
-            timed.push((name.clone(), t));
-            timed.sort_by(|a, b| b.1.total_cmp(&a.1));
-            timed.truncate(10);
+            let ranked = RankedEvent {
+                event: name,
+                global_id: global_id_col
+                    .and_then(|index| record.get(index))
+                    .map(|id| id.trim().to_string()),
+                kind,
+                gpu_time: t,
+            };
+            if kind == EventKind::Marker {
+                push_ranked(&mut top_markers, ranked, top_n);
+            } else {
+                push_ranked(&mut top_events, ranked, top_n);
+            }
         }
     }
-
-    let top_events: Vec<Value> = timed
-        .iter()
-        .map(|(name, t)| json!({ "event": name, "gpu_time": t }))
-        .collect();
+    let count = |kind| counts.get(&kind).copied().unwrap_or(0);
 
     let mut notes = vec![
-        "Counts are heuristic, derived from event-name matching in the pixtool event list."
+        "Counts classify rows by D3D12 API name (e.g. DrawIndexedInstanced(...)); rows that are not call-shaped are counted as PIX markers. ExecuteIndirect calls are counted once and not expanded."
             .to_string(),
     ];
     if name_col.is_none() {
@@ -2645,11 +2894,20 @@ fn frame_insights_from_csv(capture_path: &str, parsed: ParsedCsv) -> Result<Fram
                 .to_string(),
         );
     }
-    if time_col.is_none() {
+    if total > 0 && count(EventKind::Marker) == total {
         notes.push(
-            "No GPU-timing column was present in the exported event list, so expensive events could not be ranked."
+            "No D3D12 API call names were recognized; the export may only contain markers or use an unfamiliar naming scheme."
                 .to_string(),
         );
+    }
+    match &time_col {
+        Some((_, column)) => notes.push(format!(
+            "Events are ranked by {column:?}. Marker times are inclusive of nested work, so top_markers overlap each other and top_events."
+        )),
+        None => notes.push(
+            "No GPU duration column (e.g. \"TOP to EOP Duration\") was exported, so expensive events could not be ranked. Check pix_list_counters for the timing counter name and pass it as counter_pattern."
+                .to_string(),
+        ),
     }
     if columns_truncated {
         notes.push(
@@ -2667,60 +2925,53 @@ fn frame_insights_from_csv(capture_path: &str, parsed: ParsedCsv) -> Result<Fram
         success: true,
         capture_path: capture_path.to_string(),
         total_events: total,
-        draw_calls: draws,
-        dispatches,
-        resource_barriers: barriers,
-        render_target_changes: rt_changes,
-        copies,
+        draw_calls: count(EventKind::Draw),
+        dispatches: count(EventKind::Dispatch),
+        execute_indirect: count(EventKind::ExecuteIndirect),
+        resource_barriers: count(EventKind::Barrier),
+        render_target_changes: count(EventKind::RenderTarget),
+        copies: count(EventKind::Copy),
+        clears: count(EventKind::Clear),
+        markers: count(EventKind::Marker),
         event_columns: columns,
+        timing_column: time_col.map(|(_, column)| column),
         top_events,
+        top_markers,
+        cached,
         notes,
     })
 }
 
 pub async fn analyze_frame_insights(
     capture_path: &str,
-    include_counters: bool,
+    options: FrameAnalysisOptions,
 ) -> Result<FrameInsights> {
     let capture_path = require_capture_file_async(capture_path.to_string()).await?;
-
-    let csv = fresh_temp_path_async(".csv", None).await?;
-    let pixtool = PixTool::find()?;
-    let mut cmd = Command::new(&pixtool);
-    cmd.arg("open-capture").arg(&capture_path);
-    cmd.arg("save-event-list").arg(csv.as_os_str());
-    if include_counters {
-        push_value_option(&mut cmd, "--counters", "*")?;
-    }
-    let output = run_pixtool_command(cmd, ANALYSIS_TIMEOUT, "pixtool frame analysis").await?;
-
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    validate_artifact_command_output(
-        output.status.success(),
-        output.status.code(),
-        &stdout,
-        &stderr,
-        "frame analysis",
-    )?;
-    let parsed = match read_csv_file_async(csv.to_path_buf()).await {
-        Ok(parsed) => parsed,
-        Err(error) => {
-            return Err(anyhow::anyhow!(
-                "pixtool did not produce a valid event list: {}\nstdout: {}\nstderr: {}",
-                error,
-                public_process_output(&stdout),
-                public_process_output(&stderr)
-            ));
-        }
+    let counters = if options.include_counters {
+        Some(
+            optional_pattern(options.counter_pattern, "counter_pattern")?
+                .unwrap_or_else(|| GPU_TIMING_COUNTER_PATTERN.to_string()),
+        )
+    } else {
+        None
     };
+    let spec = EventExportSpec {
+        counters,
+        queue_name: optional_pattern(options.queue_name, "queue_name")?,
+        replay: options.replay,
+    };
+    let outcome =
+        export_event_list(&capture_path, &spec, options.refresh, "frame analysis").await?;
+    let parsed = read_csv_file_async(outcome.export.path().to_path_buf()).await?;
 
-    // The validated CSV is accepted after status and explicit diagnostics have
-    // also been checked above.
     let capture_path = capture_path.to_string_lossy().into_owned();
-    tokio::task::spawn_blocking(move || frame_insights_from_csv(&capture_path, parsed))
-        .await
-        .context("Frame-insights processing task failed")?
+    let top_n = options.top_n;
+    let cached = outcome.cached;
+    tokio::task::spawn_blocking(move || {
+        frame_insights_from_csv(&capture_path, parsed, top_n, cached)
+    })
+    .await
+    .context("Frame-insights processing task failed")?
 }
 
 /// Standard "capture not found" error with actionable guidance (SEP-1303).
@@ -2975,18 +3226,19 @@ mod tests {
     #[test]
     fn test_frame_insights_use_logical_csv_records_and_valid_artifact_success() {
         let parsed = parse_csv_bytes(
-            b"Name,GPU Duration\n\"Draw, Indexed\",1.25\nDispatch,4.5\nResourceBarrier,0.5\n",
+            b"Name,GPU Duration\n\"DrawIndexedInstanced(36, 1, 0, 0, 0)\",1.25\n\"Dispatch(8, 8, 1)\",4.5\nResourceBarrier,0.5\n",
         )
         .expect("parse frame CSV");
-        let report = frame_insights_from_csv("capture.wpix", parsed).expect("frame insights");
+        let report =
+            frame_insights_from_csv("capture.wpix", parsed, 10, false).expect("frame insights");
 
         assert!(report.success);
         assert_eq!(report.total_events, 3);
         assert_eq!(report.draw_calls, 1);
         assert_eq!(report.dispatches, 1);
         assert_eq!(report.resource_barriers, 1);
-        assert_eq!(report.top_events[0]["event"], json!("Dispatch"));
-        assert_eq!(report.top_events[0]["gpu_time"], json!(4.5));
+        assert_eq!(report.top_events[0].event, "Dispatch(8, 8, 1)");
+        assert_eq!(report.top_events[0].gpu_time, 4.5);
     }
 
     #[test]
@@ -2995,12 +3247,101 @@ mod tests {
             b"Event ID,Event Name,CPU Duration,GPU Duration\nDrawId,Dispatch,999,2.5\n",
         )
         .expect("parse frame CSV");
-        let report = frame_insights_from_csv("capture.wpix", parsed).expect("frame insights");
+        let report =
+            frame_insights_from_csv("capture.wpix", parsed, 10, false).expect("frame insights");
 
         assert_eq!(report.dispatches, 1);
         assert_eq!(report.draw_calls, 0);
-        assert_eq!(report.top_events[0]["event"], json!("Dispatch"));
-        assert_eq!(report.top_events[0]["gpu_time"], json!(2.5));
+        assert_eq!(report.top_events[0].event, "Dispatch");
+        assert_eq!(report.top_events[0].gpu_time, 2.5);
+    }
+
+    #[test]
+    fn frame_insights_separate_markers_from_api_calls_and_prefer_top_to_eop() {
+        let parsed = parse_csv_bytes(
+            concat!(
+                "Queue ID,Name,Global ID,Execution Start Time (ns),EOP to EOP Duration (ns),TOP to EOP Duration (ns)\n",
+                "0,Frame,1,0,9000,9000\n",
+                "0,BasePass,2,10,5000,5000\n",
+                "0,\"DrawIndexedInstanced(36, 1, 0, 0, 0)\",3,20,900,700\n",
+                "0,\"ExecuteIndirect(0x1, 128)\",4,30,2500,2000\n",
+                "0,\"Draw Distance Debug\",5,40,10,10\n",
+                "0,\"ClearRenderTargetView(0x2)\",6,50,30,20\n",
+            )
+            .as_bytes(),
+        )
+        .expect("parse frame CSV");
+        let report =
+            frame_insights_from_csv("capture.wpix", parsed, 2, true).expect("frame insights");
+
+        assert_eq!(
+            report.draw_calls, 1,
+            "markers containing 'Draw' are not draws"
+        );
+        assert_eq!(report.execute_indirect, 1);
+        assert_eq!(report.clears, 1);
+        assert_eq!(report.markers, 3);
+        assert_eq!(
+            report.timing_column.as_deref(),
+            Some("TOP to EOP Duration (ns)")
+        );
+        let top: Vec<_> = report
+            .top_events
+            .iter()
+            .map(|event| event.event.as_str())
+            .collect();
+        assert_eq!(
+            top,
+            [
+                "ExecuteIndirect(0x1, 128)",
+                "DrawIndexedInstanced(36, 1, 0, 0, 0)"
+            ]
+        );
+        assert_eq!(report.top_events[0].global_id.as_deref(), Some("4"));
+        let markers: Vec<_> = report
+            .top_markers
+            .iter()
+            .map(|event| event.event.as_str())
+            .collect();
+        assert_eq!(markers, ["Frame", "BasePass"]);
+        assert!(report.cached);
+    }
+
+    #[test]
+    fn event_names_are_classified_by_api_token() {
+        assert_eq!(
+            classify_event_name("DrawInstanced(3, 1, 0, 0)"),
+            EventKind::Draw
+        );
+        assert_eq!(classify_event_name("DispatchRays"), EventKind::Dispatch);
+        assert_eq!(
+            classify_event_name("SetPipelineState(0x1)"),
+            EventKind::OtherApi
+        );
+        assert_eq!(
+            classify_event_name("SetGraphicsRootSignature"),
+            EventKind::OtherApi
+        );
+        assert_eq!(classify_event_name("Shadow Depths"), EventKind::Marker);
+        assert_eq!(classify_event_name("DrawOpaque: 42"), EventKind::Marker);
+        assert_eq!(classify_event_name("TranslucencyPass"), EventKind::Marker);
+        assert_eq!(classify_event_name(""), EventKind::Marker);
+    }
+
+    #[test]
+    fn gpu_duration_column_ignores_timestamps_and_prefers_top_to_eop() {
+        let headers = StringRecord::from(vec![
+            "Name",
+            "Execution Start Time (ns)",
+            "EOP to EOP Duration (ns)",
+            "TOP to EOP Duration (ns)",
+        ]);
+        assert_eq!(
+            gpu_duration_column(&headers),
+            Some((3, "TOP to EOP Duration (ns)".to_string()))
+        );
+        let timestamps = StringRecord::from(vec!["Name", "GPU Start Time"]);
+        assert_eq!(gpu_duration_column(&timestamps), None);
     }
 
     #[test]
@@ -3018,27 +3359,32 @@ mod tests {
 
     #[test]
     fn test_event_page_enforces_inline_byte_budget() {
-        let mut first = StringRecord::new();
-        first.extend(["0", &"a".repeat(600_000), "1"]);
-        let mut second = StringRecord::new();
-        second.extend(["0", &"b".repeat(600_000), "2"]);
-        let parsed = ParsedCsv {
-            headers: StringRecord::from(vec!["Queue ID", "Name", "Global ID"]),
-            records: vec![first, second],
-        };
+        let directory = tempfile::tempdir().expect("events directory");
+        let path = directory.path().join("events.csv");
+        std::fs::write(
+            &path,
+            format!(
+                "Queue ID,Name,Global ID\n0,{},1\n0,{},2\n",
+                "a".repeat(600_000),
+                "b".repeat(600_000)
+            ),
+        )
+        .expect("write events");
 
-        let page = event_page(&parsed, 0, 2).expect("bounded page");
+        let page = query_event_page(&path, &EventQuery::default(), 0, 2).expect("bounded page");
         assert_eq!(page.rows.len(), 1);
         assert!(page.byte_limited);
         assert_eq!(page.offset + page.rows.len(), 1);
 
-        let mut oversized = StringRecord::new();
-        oversized.extend(["0", &"x".repeat(MAX_INLINE_EVENT_PAYLOAD_BYTES), "1"]);
-        let parsed = ParsedCsv {
-            headers: StringRecord::from(vec!["Queue ID", "Name", "Global ID"]),
-            records: vec![oversized],
-        };
-        assert!(event_page(&parsed, 0, 1).is_err());
+        std::fs::write(
+            &path,
+            format!(
+                "Queue ID,Name,Global ID\n0,{},1\n",
+                "x".repeat(MAX_INLINE_EVENT_PAYLOAD_BYTES)
+            ),
+        )
+        .expect("write oversized event");
+        assert!(query_event_page(&path, &EventQuery::default(), 0, 1).is_err());
         assert!(bounded_inline_header("h".repeat(MAX_INLINE_EVENT_PAYLOAD_BYTES)).is_none());
         assert_eq!(
             bounded_inline_header("Queue ID,Name,Global ID".to_string()).as_deref(),
@@ -3075,7 +3421,8 @@ mod tests {
             records: vec![record],
         };
 
-        let report = frame_insights_from_csv("capture.wpix", parsed).expect("frame insights");
+        let report =
+            frame_insights_from_csv("capture.wpix", parsed, 10, false).expect("frame insights");
         assert!(
             report.notes.iter().any(|note| note.contains("truncated")),
             "the report should disclose event-name truncation"

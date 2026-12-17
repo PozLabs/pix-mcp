@@ -9,7 +9,7 @@ use serde::Serialize;
 use tokio::process::Command;
 
 use crate::pix::PixTool;
-use crate::pix::pixtool::{PROCESS_OUTPUT_DIAGNOSTIC_PREFIX, run_pixtool_command};
+use crate::pix::pixtool::{PROCESS_OUTPUT_DIAGNOSTIC_PREFIX, PixtoolLane, run_pixtool_command};
 use crate::security;
 
 const PIXTOOL_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -36,7 +36,9 @@ pub struct PixCapabilities {
     pub event_analysis: bool,
     pub resource_export: bool,
     pub high_frequency_counters: bool,
+    /// `collect-occupancy`; removed from pixtool in 2612.x.
     pub occupancy_collection: bool,
+    pub region_recapture: bool,
     pub capture_upgrade: bool,
     pub detected_commands: Vec<String>,
 }
@@ -50,6 +52,28 @@ pub struct PixStorageStatus {
     pub path: Option<String>,
     pub query_api_enabled: bool,
     pub note: String,
+}
+
+/// A tool shipped with recent PIX releases that complements this server.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct PixCompanionTool {
+    pub found: bool,
+    pub path: Option<String>,
+    pub purpose: String,
+}
+
+/// Official agent-facing tools installed beside pixtool. pix-mcp does not
+/// proxy them; register them as separate MCP servers when they are present.
+#[derive(Debug, Serialize, schemars::JsonSchema)]
+pub struct PixCompanions {
+    /// MCP server for querying Timing Captures (`PixTimingCapturesMcp.exe`).
+    pub timing_captures_mcp: PixCompanionTool,
+    /// MCP server for DirectX GPU crash/TDR dumps (`DxDmpMcp.exe`).
+    pub dxdmp_mcp: PixCompanionTool,
+    /// Command-line GPU dump analyzer (`DxDmp.exe`).
+    pub dxdmp_cli: PixCompanionTool,
+    /// Agent skill and knowledge base for dump diagnosis.
+    pub dxdmp_agent_kit: PixCompanionTool,
 }
 
 /// Result of `pix_status`.
@@ -68,6 +92,9 @@ pub struct StatusReport {
     pub capabilities: Option<PixCapabilities>,
     /// Presence of the native timing-query library; never loaded by pix-mcp.
     pub pixstorage: PixStorageStatus,
+    /// Official PIX MCP servers and agent tooling installed beside pixtool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub companions: Option<PixCompanions>,
     /// Whether the process is running elevated (required for timing captures).
     pub is_admin: bool,
     /// Whether user-controlled application launches are allowed while elevated.
@@ -86,10 +113,12 @@ pub async fn handle_pix_status() -> Result<StatusReport> {
     let mut pixtool_version = None;
     let mut capabilities = None;
     let mut pixstorage = unavailable_pixstorage();
+    let mut companions = None;
     let pixtool = match PixTool::find() {
         Ok(path) => {
             pixtool_version = infer_installation_version(&path);
             pixstorage = inspect_pixstorage(&path);
+            companions = Some(inspect_companions(&path));
             let probe_error = match probe_pixtool(&path).await {
                 Ok(detected) => {
                     capabilities = Some(detected);
@@ -120,9 +149,7 @@ pub async fn handle_pix_status() -> Result<StatusReport> {
     let mut suggestions = Vec::new();
     if !pixtool.found {
         suggestions.push(
-            "Install PIX from the Microsoft Store: \
-             https://apps.microsoft.com/store/detail/pix-on-windows/9PGD9BTP9D71"
-                .to_string(),
+            "Install PIX on Windows from https://devblogs.microsoft.com/pix/download/".to_string(),
         );
         suggestions.push("Or set the PIXTOOL_PATH environment variable to pixtool.exe".to_string());
     } else if pixtool.error.is_some() {
@@ -138,6 +165,20 @@ pub async fn handle_pix_status() -> Result<StatusReport> {
             "Use a separate non-elevated server for application-launch tools; timing capture remains enabled here"
                 .to_string(),
         );
+    }
+    if let Some(companions) = companions.as_ref() {
+        if let Some(path) = companions.timing_captures_mcp.path.as_deref() {
+            suggestions.push(format!(
+                "Register {path} as an additional MCP server to query Timing Captures taken with \
+                 pix_timing_capture"
+            ));
+        }
+        if let Some(path) = companions.dxdmp_mcp.path.as_deref() {
+            suggestions.push(format!(
+                "Register {path} as an additional MCP server to diagnose GPU hang/TDR dumps \
+                 (.dxdmp)"
+            ));
+        }
     }
     if suggestions.is_empty() {
         suggestions.push("All systems operational".to_string());
@@ -155,6 +196,7 @@ pub async fn handle_pix_status() -> Result<StatusReport> {
         pixtool_version,
         capabilities,
         pixstorage,
+        companions,
         is_admin,
         elevated_launch_allowed,
         captures_directory,
@@ -176,8 +218,13 @@ pub async fn handle_pix_status() -> Result<StatusReport> {
 async fn probe_pixtool(path: &Path) -> Result<PixCapabilities> {
     let mut command = Command::new(path);
     command.args(["--log=off", "--output=quiet", "--help"]);
-    let output =
-        run_pixtool_command(command, PIXTOOL_PROBE_TIMEOUT, "pixtool health check").await?;
+    let output = run_pixtool_command(
+        command,
+        PixtoolLane::Probe,
+        PIXTOOL_PROBE_TIMEOUT,
+        "pixtool health check",
+    )
+    .await?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     if stdout
@@ -215,6 +262,7 @@ fn parse_capabilities(help: &str) -> PixCapabilities {
         "save-screenshot",
         "save-high-frequency-counters",
         "collect-occupancy",
+        "recapture-region",
         "upgrade-gpu-capture",
     ];
     let detected_commands = COMMANDS
@@ -232,6 +280,7 @@ fn parse_capabilities(help: &str) -> PixCapabilities {
         resource_export: has("save-resource") && has("save-screenshot"),
         high_frequency_counters: has("save-high-frequency-counters"),
         occupancy_collection: has("collect-occupancy"),
+        region_recapture: has("recapture-region"),
         capture_upgrade: has("upgrade-gpu-capture"),
         detected_commands,
     }
@@ -255,6 +304,47 @@ fn unavailable_pixstorage() -> PixStorageStatus {
         query_api_enabled: false,
         note: "PixStorage.dll was not inspected because pixtool is unavailable. Native timing queries are not exposed."
             .to_string(),
+    }
+}
+
+fn companion(path: std::path::PathBuf, is_directory: bool, purpose: &str) -> PixCompanionTool {
+    let found = if is_directory {
+        path.is_dir()
+    } else {
+        path.is_file()
+    };
+    PixCompanionTool {
+        found,
+        path: found.then(|| path.to_string_lossy().into_owned()),
+        purpose: purpose.to_string(),
+    }
+}
+
+fn inspect_companions(pixtool: &Path) -> PixCompanions {
+    PixCompanions {
+        timing_captures_mcp: companion(
+            pixtool.with_file_name("PixTimingCapturesMcp.exe"),
+            false,
+            "Official PIX MCP server for querying Timing Captures (CPU/GPU timelines).",
+        ),
+        dxdmp_mcp: companion(
+            pixtool.with_file_name("DxDmpMcp.exe"),
+            false,
+            "Official PIX MCP server for diagnosing DirectX GPU hang/TDR dumps (.dxdmp).",
+        ),
+        dxdmp_cli: companion(
+            pixtool.with_file_name("DxDmp.exe"),
+            false,
+            "Command-line analyzer for DirectX GPU dumps (.dxdmp).",
+        ),
+        dxdmp_agent_kit: companion(
+            pixtool
+                .with_file_name("Tools")
+                .join("DxDmp")
+                .join("agent-kit"),
+            true,
+            "pix-diagnose agent skill and GPU-hang knowledge base for DxDmp.",
+        ),
     }
 }
 
@@ -295,12 +385,43 @@ mod tests {
         assert!(capabilities.high_frequency_counters);
         assert!(capabilities.occupancy_collection);
         assert!(capabilities.capture_upgrade);
+        assert!(!capabilities.region_recapture);
+
+        // PIX 2612.x lists recapture-region but no longer collect-occupancy.
+        let pix_2612 = parse_capabilities(concat!(
+            "Usage: pixtool <command>\n",
+            "save-high-frequency-counters <filename> [...]\n",
+            "recapture-region <outputFilePath> [...]\n",
+        ));
+        assert!(pix_2612.region_recapture);
+        assert!(!pix_2612.occupancy_collection);
 
         // A longer token must not be treated as an advertised command.
         assert!(!help_has_command(
             "Usage: pixtool save-event-listing",
             "save-event-list"
         ));
+    }
+
+    #[test]
+    fn companion_tools_are_detected_beside_pixtool() {
+        let directory = tempfile::tempdir().expect("PIX directory");
+        let pixtool = directory.path().join("pixtool.exe");
+        std::fs::write(directory.path().join("DxDmpMcp.exe"), b"").expect("DxDmpMcp");
+        std::fs::create_dir_all(
+            directory
+                .path()
+                .join("Tools")
+                .join("DxDmp")
+                .join("agent-kit"),
+        )
+        .expect("agent kit");
+
+        let companions = inspect_companions(&pixtool);
+        assert!(companions.dxdmp_mcp.found);
+        assert!(companions.dxdmp_agent_kit.found);
+        assert!(!companions.timing_captures_mcp.found);
+        assert!(companions.timing_captures_mcp.path.is_none());
     }
 
     #[test]

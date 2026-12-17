@@ -1,13 +1,15 @@
 //! Consolidated workflow tool: launch + GPU capture + frame analysis.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
 
 use anyhow::Result;
 use rmcp::schemars;
 use serde::{Deserialize, Serialize};
 
-use super::analysis::{FrameInsights, analyze_frame_insights};
+use super::analysis::{FrameAnalysisOptions, FrameInsights, analyze_frame_insights};
+use super::launch::LaunchInputs;
 use crate::pix::PixTool;
+use crate::pix::pixtool::ReplayOptions;
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -23,6 +25,9 @@ pub struct CaptureAndAnalyzeArgs {
     /// Working directory for the executable.
     #[serde(default)]
     pub working_dir: Option<String>,
+    /// Environment variables for the application (pixtool `--setenv`).
+    #[serde(default)]
+    pub env: Option<BTreeMap<String, String>>,
     /// Also extract a screenshot of the final frame (default: true).
     #[serde(default)]
     pub include_screenshot: Option<bool>,
@@ -52,39 +57,28 @@ pub struct CaptureAndAnalyzeReport {
 pub async fn handle_pix_capture_and_analyze(
     args: CaptureAndAnalyzeArgs,
 ) -> Result<CaptureAndAnalyzeReport> {
-    let exe = PathBuf::from(&args.exe_path);
-
     let raw_output = args.output_path.ok_or_else(|| {
         anyhow::anyhow!("output_path is required: provide a path to save the .wpix capture")
     })?;
     let output_path = super::capture::normalize_wpix_output(&raw_output, "output_path")?;
-
-    let cmd_args = args.args.unwrap_or_default();
-    let cmd_args_ref: Vec<&str> = cmd_args.iter().map(|s| s.as_str()).collect();
-    let working_dir = args.working_dir.map(PathBuf::from);
+    let inputs = LaunchInputs::new(&args.exe_path, args.args, args.working_dir, args.env);
 
     // 1. Launch + capture.
-    let capture = PixTool::gpu_capture_launch(
-        &exe,
-        &cmd_args_ref,
-        &output_path,
-        working_dir.as_deref(),
-        args.frames,
-    )
-    .await?;
+    let capture = PixTool::gpu_capture_launch(&inputs.spec(), &output_path, args.frames).await?;
     let capture_path = capture.output_path.to_string_lossy().to_string();
 
-    // 2. Heuristic frame analysis (with counters for timing).
+    // 2. Heuristic frame analysis (with GPU timing counters).
     let mut warnings = Vec::new();
-    let insights = match analyze_frame_insights(&capture_path, true).await {
-        Ok(insights) => Some(insights),
-        Err(error) => {
-            warnings.push(format!(
-                "Frame analysis failed after the capture was saved: {error}"
-            ));
-            None
-        }
-    };
+    let insights =
+        match analyze_frame_insights(&capture_path, FrameAnalysisOptions::default()).await {
+            Ok(insights) => Some(insights),
+            Err(error) => {
+                warnings.push(format!(
+                    "Frame analysis failed after the capture was saved: {error}"
+                ));
+                None
+            }
+        };
 
     // 3. Optional screenshot of the final frame (saved, not embedded).
     let screenshot_path = if args.include_screenshot.unwrap_or(true) {
@@ -102,6 +96,7 @@ pub async fn handle_pix_capture_and_analyze(
             embed_image: false,
             max_dimension: 1280,
             replace_existing: false,
+            replay: ReplayOptions::default(),
         })
         .await
         {
@@ -122,11 +117,24 @@ pub async fn handle_pix_capture_and_analyze(
     };
 
     let tool_args = serde_json::json!({ "capture_path": capture_path.clone() });
-    let next_steps = vec![
+    let mut next_steps = vec![
         format!("Open in PIX GUI: pix_open_capture {tool_args}"),
         format!("Full event list: pix_get_event_list {tool_args}"),
         format!("Debug-layer validation: pix_run_analysis {tool_args}"),
     ];
+    if let Some(column) = insights
+        .as_ref()
+        .and_then(|insights| insights.timing_column.as_deref())
+    {
+        // Reuses the cached timing export, so no additional replay is needed.
+        let hottest = serde_json::json!({
+            "capture_path": capture_path.clone(),
+            "counters": super::analysis::GPU_TIMING_COUNTER_PATTERN,
+            "sort_by": column,
+            "columns": [column],
+        });
+        next_steps.insert(1, format!("Hottest events: pix_get_event_list {hottest}"));
+    }
 
     Ok(CaptureAndAnalyzeReport {
         // Reaching this point means the primary operation (the no-clobber

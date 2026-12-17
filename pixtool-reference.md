@@ -1,18 +1,20 @@
-# `pixtool.exe` — complete command reference (PIX on Windows 2603.25)
+# `pixtool.exe` — complete command reference (PIX on Windows 2612.15)
 
-> **Source of truth: the installed binary, not a blog.** Every command, description,
-> argument and sub-option below is a verbatim dump of `pixtool --help` and
-> `pixtool --help <command>` from
-> `C:\Program Files\Microsoft PIX\2603.25\pixtool.exe`, captured 2026-06-12.
-> Regenerate after a PIX update — option sets change between versions.
+> **Source of truth: the installed binary, not a blog.** The command index matches
+> `pixtool --help` from `C:\Program Files\Microsoft PIX\2612.15\pixtool.exe`. The sections for
+> `launch`, `open-capture`, `save-event-list`, `save-resource`, `save-high-frequency-counters`,
+> `recapture-region`, `upgrade-gpu-capture`, and `take-new-timing-capture` were re-checked
+> against 2612.15 (only `open-capture` and `take-new-timing-capture` changed); the remaining
+> sections are verbatim dumps from 2603.25 (2026-06-12). `collect-occupancy` was removed in
+> 2612.x. Regenerate after a PIX update — option sets change between versions.
 >
 > Reproduce:
 > ```powershell
-> $pt = 'C:\Program Files\Microsoft PIX\2603.25\pixtool.exe'
+> $pt = (Get-ChildItem 'C:\Program Files\Microsoft PIX\*\pixtool.exe' | Sort-Object FullName | Select-Object -Last 1).FullName
 > & $pt --help
 > foreach ($c in @('launch','launch-app','set-gpu-capture-parameters','take-capture',
 >   'programmatic-capture','save-capture','save-all-captures','open-capture','list-counters',
->   'save-event-list','run-debug-layer','collect-occupancy','save-high-frequency-counters',
+>   'save-event-list','run-debug-layer','save-high-frequency-counters',
 >   'save-screenshot','save-resource','begin-recapture','end-recapture','recapture-single-playback',
 >   'perform-single-playback','recapture-region','take-new-timing-capture','attach','export-to-cpp',
 >   'upgrade-gpu-capture')) { "### $c"; & $pt --help $c }
@@ -51,7 +53,7 @@ pixtool open-capture foo.wpix list-counters
 pixtool open-capture --remote=192.168.1.1 foo.wpix save-event-list eventlist.txt --counter-groups=D3D*
 ```
 
-## Command index (24 verbs)
+## Command index (23 verbs in 2612.15)
 
 | # | Command | One-line |
 |---|---------|----------|
@@ -66,19 +68,21 @@ pixtool open-capture --remote=192.168.1.1 foo.wpix save-event-list eventlist.txt
 | 9 | [`list-counters`](#list-counters) | List all available counters |
 | 10 | [`save-event-list`](#save-event-list) | Save the event list as CSV |
 | 11 | [`run-debug-layer`](#run-debug-layer) | Force a playback with the D3D12 debug layer |
-| 12 | [`collect-occupancy`](#collect-occupancy) | Collect GPU occupancy data |
-| 13 | [`save-high-frequency-counters`](#save-high-frequency-counters) | Save High Frequency Counters CSV |
-| 14 | [`save-screenshot`](#save-screenshot) | Save the capture's screenshot as PNG |
-| 15 | [`save-resource`](#save-resource) | Save a resource from a given draw call |
-| 16 | [`begin-recapture`](#begin-recapture) | Begin a capture of pixtool itself |
-| 17 | [`end-recapture`](#end-recapture) | End a recapture |
-| 18 | [`recapture-single-playback`](#recapture-single-playback) | Capture a playback of the open file |
-| 19 | [`perform-single-playback`](#perform-single-playback) | Perform one playback of the open file |
-| 20 | [`recapture-region`](#recapture-region) | Recapture a GlobalID region of the open file |
-| 21 | [`take-new-timing-capture`](#take-new-timing-capture) | Take a Timing Capture |
-| 22 | [`attach`](#attach) | Attach to a running process |
-| 23 | [`export-to-cpp`](#export-to-cpp) | Export the captured frame as a C++ project |
-| 24 | [`upgrade-gpu-capture`](#upgrade-gpu-capture) | Upgrade a capture file to the latest format |
+| 12 | [`save-high-frequency-counters`](#save-high-frequency-counters) | Save High Frequency Counters CSV |
+| 13 | [`save-screenshot`](#save-screenshot) | Save the capture's screenshot as PNG |
+| 14 | [`save-resource`](#save-resource) | Save a resource from a given draw call |
+| 15 | [`begin-recapture`](#begin-recapture) | Begin a capture of pixtool itself |
+| 16 | [`end-recapture`](#end-recapture) | End a recapture |
+| 17 | [`recapture-single-playback`](#recapture-single-playback) | Capture a playback of the open file |
+| 18 | [`perform-single-playback`](#perform-single-playback) | Perform one playback of the open file |
+| 19 | [`recapture-region`](#recapture-region) | Recapture a GlobalID region of the open file |
+| 20 | [`take-new-timing-capture`](#take-new-timing-capture) | Take a Timing Capture |
+| 21 | [`attach`](#attach) | Attach to a running process |
+| 22 | [`export-to-cpp`](#export-to-cpp) | Export the captured frame as a C++ project |
+| 23 | [`upgrade-gpu-capture`](#upgrade-gpu-capture) | Upgrade a capture file to the latest format |
+
+> **Removed in 2612.x:** `collect-occupancy` (present in 2603.25) is no longer listed.
+> `pix_status` reports `occupancy_collection: false` on these versions.
 
 > **Not in pixtool:** *Pixel History* and *Debug Pixel* are **GUI-only** (WinPix.exe) —
 > they are not pixtool verbs. The closest headless equivalents are
@@ -163,9 +167,8 @@ Wait for a programmatic capture to be triggered by the currently launched app
     --until-exit   Captures all programmatic captures from the app into multiple capture files.
                    Use save-all-captures to save these files to a specific directory.
 ```
-> Pairs with the engine's in-app PIX trigger (`PIXBeginCapture`/F12 path in
-> `d3drs_core_sync.cpp`) so the captured frame is the exact one the engine asks for —
-> the right tool for a deterministic c01 frame.
+> Pairs with the application's in-process PIX trigger (`PIXBeginCapture`/`PIXEndCapture`) so
+> the captured frame is the exact one the application asks for.
 
 ### <a id="save-capture"></a>6. `save-capture`
 ```
@@ -184,7 +187,7 @@ Example:
   pixtool launch d3d12hellotriangle.exe programmatic-capture --until-exit save-all-captures c:\output
 ```
 
-### <a id="attach"></a>22. `attach`
+### <a id="attach"></a>21. `attach`
 ```
 attach <targetProcessId>
 Attach to the specified running process
@@ -212,15 +215,18 @@ Attach to the specified running process
 open-capture <filename> [...]
 Opens a Windows GPU capture wpix file
 
-    --remote=<machine name>                        Remote analysis machine. Default: localhost
-    --use-replay-time-executeindirect-buffers      Use replay-time ExecuteIndirect argument buffers
-                                                   instead of capture-time buffers.
-    --disable-gpu-plugins                          Do not load GPU Plugins while the capture is open.
-    --enable-recreate-at-gpuva                     Recreate heaps and buffer resources at capture-time
-                                                   GPUVAs if the replay device supports it.
-    --enable-application-specific-driver-state     Set application specific driver workarounds during replay.
-    --force-set-application-specific-driver-state  Force set those workarounds irrespective of device/driver mismatch.
+    --remote=<machine name>                       Specifies the remote analysis machine.
+                                                  Default: localhost
+    --use-replay-time-executeindirect-buffers     Use replay-time ExecuteIndirect argument buffers instead of capture-time
+                                                  buffers for any commands operating on this capture.
+    --disable-gpu-plugins                         Do not load GPU Plugins while the capture is open.
+    --enable-recreate-at-gpuva                    Recreate heaps and buffer resources at at capture-time GPUVAs if the replay device supports it
+
+    --disable-application-specific-driver-state   Do not set application specific driver workarounds during replay
+    --force-set-application-specific-driver-state Force set application specific driver workarounds during replay, irrespective of device/driver mismatch
 ```
+> **Changed in 2612.x:** `--enable-application-specific-driver-state` (2603.25) was replaced by
+> `--disable-application-specific-driver-state`; the workarounds are now applied by default.
 
 ### <a id="list-counters"></a>9. `list-counters`
 ```
@@ -250,14 +256,7 @@ Forces a playback with the debug layer enabled
 This command doesn't generate any output, although it does validate that playback succeeds.
 ```
 
-### <a id="collect-occupancy"></a>12. `collect-occupancy`
-```
-collect-occupancy
-Makes pixtool collect GPU occupancy data for the capture
-This command doesn't generate any output, although it does validate that playback succeeds.
-```
-
-### <a id="save-high-frequency-counters"></a>13. `save-high-frequency-counters`
+### <a id="save-high-frequency-counters"></a>12. `save-high-frequency-counters`
 ```
 save-high-frequency-counters <filename> [...]
 Collects and saves High Frequency Counters data in CSV format
@@ -266,13 +265,13 @@ Collects and saves High Frequency Counters data in CSV format
     --merge                Merges the timestamps to a single column and coalesces the counter data.
 ```
 
-### <a id="save-screenshot"></a>14. `save-screenshot`
+### <a id="save-screenshot"></a>13. `save-screenshot`
 ```
 save-screenshot <filename>
 Saves the capture's screenshot as a PNG file
 ```
 
-### <a id="save-resource"></a>15. `save-resource`
+### <a id="save-resource"></a>14. `save-resource`
 ```
 save-resource <filename> [...]
 Saves a resource from a given draw call
@@ -290,15 +289,14 @@ Defaults: RTV 0; the current contents of the resource in the LAST event that has
 Use --global-id or --marker to choose the event. File format is set by the extension.
 When a marker appears in multiple queues, the behavior is undefined.
 ```
-> ★ **Headless per-draw output for 109-1:** `--global-id=<id>` dumps the bound render
-> target (or `--depth`) as it stood at that specific draw → dump the draw that colours the
-> dark wall crop and read its RGB, the CLI analogue of GUI Pixel History.
+> `--global-id=<id>` dumps the bound render target (or `--depth`) as it stood at that
+> specific draw — the closest headless analogue of GUI Pixel History.
 
 ---
 
 ## Recapture / replay / region
 
-### <a id="begin-recapture"></a>16. `begin-recapture`
+### <a id="begin-recapture"></a>15. `begin-recapture`
 ```
 begin-recapture
 Begins a capture of pixtool itself
@@ -306,14 +304,14 @@ pixtool must be launched for GPU capture from either PIX or another instance of 
 otherwise this command will fail.
 ```
 
-### <a id="end-recapture"></a>17. `end-recapture`
+### <a id="end-recapture"></a>16. `end-recapture`
 ```
 end-recapture
 Ends a recapture
 begin-recapture must precede this command.
 ```
 
-### <a id="recapture-single-playback"></a>18. `recapture-single-playback`
+### <a id="recapture-single-playback"></a>17. `recapture-single-playback`
 ```
 recapture-single-playback [...]
 Performs capture of a playback of the currently open file
@@ -322,7 +320,7 @@ Performs capture of a playback of the currently open file
     --expand-execute       Expands the contents of ExecuteIndirect argument buffers during replay.
 ```
 
-### <a id="perform-single-playback"></a>19. `perform-single-playback`
+### <a id="perform-single-playback"></a>18. `perform-single-playback`
 ```
 perform-single-playback [...]
 Performs one single playback of the currently open file
@@ -338,7 +336,7 @@ Performs one single playback of the currently open file
                                      Only valid with --time-cpu.
 ```
 
-### <a id="recapture-region"></a>20. `recapture-region`
+### <a id="recapture-region"></a>19. `recapture-region`
 ```
 recapture-region <outputFilePath> [...]
 Recaptures a region of the currently open capture file
@@ -354,26 +352,77 @@ Example:
 
 ## Timing capture
 
-### <a id="take-new-timing-capture"></a>21. `take-new-timing-capture`
+### <a id="take-new-timing-capture"></a>20. `take-new-timing-capture`
 ```
 take-new-timing-capture <filename> [--duration=<n>] [...]
 Take a New Timing Capture of the current app and save it
 
-    filename            Target capture file path. The target directory must exist.
-    --duration=<n>      Capture duration in milliseconds. Default: 100
-    --sampleRate=<n>    CPU sampling rate (samples/sec). Default: 1000, Min: 1, Max: 8000.
-                        No effect if --noCpuSamples.
-    --noCpuSamples      Exclude CPU samples from the capture.
-    --noCallstacks      Do not capture callstacks on context switches.
-    --noGpuTimings      Exclude GPU timings from the capture.
+    filename                                Target capture file path. The target path directory must exist.
+
+    --duration=<n>                          Capture duration in milliseconds
+                                            Default: 100
+
+    --until-exit                            Capture until the target process exits.
+                                            Cannot be combined with --duration.
+
+    --circular                              Capture into a ring buffer that keeps the most recent data
+                                            instead of capturing sequentially. Use --max-file-size-mb to
+                                            control how much history the ring buffer retains.
+                                            Cannot be combined with --etl.
+
+    --max-file-size-mb=<n>                  Memory limit for the circular capture ring buffer, in
+                                            megabytes. Has no effect without --circular.
+                                            Default: 4096, Min: 256, Max: 8192
+
+    --etl                                   Write the raw ETW trace to <filename> instead of processing
+                                            it into a .wpix capture.
+
+    --sample-rate=<n>                       CPU sampling rate in samples per second, no effect if --no-cpu-samples is specified
+                                            Default: 1000, Min: 1, Max: 8000
+
+    --no-cpu-samples                        Exclude CPU samples from the capture
+
+    --no-callstacks                         Do not capture callstacks on context switches
+
+    --no-gpu-timings                        Exclude GPU timings from the capture. This also excludes
+                                            GPU memory usage.
+
+    --no-gpu-memory                         Exclude GPU memory usage from the capture
+
+    --no-gpu-only-events                    Also show PIX events raised on GPU contexts on the CPU
+                                            timeline of the thread that raised them
+
+    --file-io                               Capture file I/O events
+
+    --virtual-alloc-events                  Capture VirtualAlloc/VirtualFree events
+
+    --heap-alloc-events                     Capture heap allocation events
+
+    --pix-alloc-events                      Capture PIX memory allocation events
+
+    --page-faults                           Capture page fault events
+
+    --clr-data                              Capture .NET/CLR data for managed applications
+
+    --stacks-for-all-processes              Capture callstacks for every process, not just the target
+
+    --merge-kernel-images                   Merge kernel images so that kernel symbols resolve
+
+    --minimal-instrumentation               Use minimal ETW instrumentation of the D3D12 runtime. Includes
+                                            GPU timings for PIX events, markers, and command list executions only.
+                                            Requires Agility SDK 1.717 or newer.
+
+The camelCase spellings that earlier releases accepted -- --sampleRate, --noCpuSamples,
+--noCallstacks and --noGpuTimings -- still work, so existing scripts do not need updating.
 ```
-> Timing captures require **administrator** privileges.
+> Timing captures require **administrator** privileges. pix-mcp keeps the camelCase spellings
+> for compatibility with 2603.x and emits the 2612-only switches only when requested.
 
 ---
 
 ## Export / maintenance
 
-### <a id="export-to-cpp"></a>23. `export-to-cpp`
+### <a id="export-to-cpp"></a>22. `export-to-cpp`
 ```
 export-to-cpp <directory> [--force] [--use-winpixeventruntime] [...]
 Exports PIX captured frame as C++ project
@@ -391,7 +440,7 @@ Example:
   pixtool launch C:\...\D3D12HelloTriangle.exe take-capture --open export-to-cpp --force --use-replay-time-executeindirect-buffers C:\exportedprojects
 ```
 
-### <a id="upgrade-gpu-capture"></a>24. `upgrade-gpu-capture`
+### <a id="upgrade-gpu-capture"></a>23. `upgrade-gpu-capture`
 ```
 upgrade-gpu-capture <sourceCapturePath> [--dest=<destCapturePath>]
 Upgrades a GPU capture file to the latest format
@@ -402,12 +451,14 @@ Upgrades a GPU capture file to the latest format
 
 ---
 
-## How this maps to the BUG-109 open points
+## Common verb chains
 
-| Need | Verb chain |
-|------|-----------|
-| Capture a deterministic c01 frame | engine F12 trigger + `launch … programmatic-capture --open save-capture c01.wpix` (avoid `--command-line` arg bug: put `runworld` in `autoexec.cfg`) |
-| List every draw + Global IDs | `open-capture c01.wpix save-event-list events.csv --counters=*` |
-| Dump the RGB a specific draw wrote (109-1 dark crop) | `open-capture c01.wpix save-resource draw.png --global-id=<id>` (add `--rtv=N` / `--depth` as needed) |
-| Visual check / GUI Pixel History & Debug Pixel | open in WinPix.exe (GUI-only; not a pixtool verb) |
-| Count un-fused LightmapTex (109-3) | `save-event-list` + inspect per-draw bound SRVs, or per-draw `save-resource` diffs |
+| Need | Verb chain | pix-mcp tool |
+|------|-----------|--------------|
+| Capture an application-selected frame | `launch <exe> programmatic-capture save-capture frame.wpix` | `pix_programmatic_capture` |
+| Capture a later frame of a launched app | `launch <exe>` then `attach <app pid> take-capture save-capture frame.wpix` | `pix_launch` + `pix_gpu_capture` |
+| List every event + Global IDs + GPU durations | `open-capture frame.wpix save-event-list events.csv --counters=*Duration*` | `pix_get_event_list` / `pix_analyze_frame` |
+| Dump the render target a specific draw wrote | `open-capture frame.wpix save-resource draw.png --global-id=<id>` (add `--rtv=N` / `--depth`) | `pix_get_screenshot` |
+| Isolate a pass into a smaller capture | `open-capture frame.wpix recapture-region pass.wpix --start=<id> --end=<id>` | `pix_recapture_region` |
+| Hardware counter samples over time | `open-capture frame.wpix save-high-frequency-counters hfc.csv` | `pix_save_high_frequency_counters` |
+| GUI Pixel History & Debug Pixel | open in WinPix.exe (GUI-only; not a pixtool verb) | `pix_open_capture` |

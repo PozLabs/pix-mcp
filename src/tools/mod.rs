@@ -2,6 +2,9 @@
 
 mod analysis;
 mod capture;
+mod derived;
+pub mod event_cache;
+mod event_query;
 mod launch;
 mod prompts;
 mod resources;
@@ -616,10 +619,11 @@ impl PixServer {
 
     #[tool(
         name = "pix_launch",
-        description = "Launch an executable under pixtool. NOTE: this returns pixtool's launcher \
-                       PID, not the game's, and does not leave a process you can later GPU-capture \
-                       by PID. Use pix_gpu_capture_launch for the next presented frame or \
-                       pix_programmatic_capture for an application-selected region.",
+        description = "Launch an executable under PIX and leave it running. Returns the pixtool \
+                       launcher PID and, when it can be identified, the application's \
+                       target_process_id: once the app reaches the frame of interest, pass that \
+                       PID to pix_gpu_capture. Use pix_gpu_capture_launch for the first presented \
+                       frame or pix_programmatic_capture for an application-selected region.",
         annotations(title = "Launch with PIX", destructive_hint = true)
     )]
     async fn pix_launch(
@@ -915,9 +919,10 @@ impl PixServer {
 
     #[tool(
         name = "pix_analyze_frame",
-        description = "Heuristic frame triage from a capture: draw/dispatch/barrier counts, \
-                       render-target changes, and the most expensive GPU events. Great first step \
-                       for performance debugging.",
+        description = "Heuristic frame triage from a capture: draw/dispatch/ExecuteIndirect/\
+                       barrier counts classified by D3D12 API name, and the most expensive API \
+                       events and PIX markers by GPU duration (TOP to EOP). Great first step for \
+                       performance debugging; the replay is cached for follow-up event queries.",
         annotations(title = "Analyze frame", read_only_hint = true)
     )]
     async fn pix_analyze_frame(
@@ -937,9 +942,11 @@ impl PixServer {
 
     #[tool(
         name = "pix_get_event_list",
-        description = "Extract the event list (D3D12 API calls, draw calls, GPU events) from a \
-                       capture. Returns a paginated slice (offset/limit/response_format) or saves \
-                       the full CSV when output_path is given.",
+        description = "Extract the event list (D3D12 API calls, draw calls, markers) from a \
+                       capture. Filter server-side with name_contains, global_id_min/max, and \
+                       queue_name; select columns; sort_by a numeric counter column; and page \
+                       with offset/limit. The replay is cached, so paging and re-filtering are \
+                       fast. Saves the (filtered) CSV when output_path is given.",
         annotations(title = "Get event list", destructive_hint = true),
         output_schema = rmcp::handler::server::tool::schema_for_output::<analysis::EventListReport>()
             .expect("EventListReport must produce a valid object output schema"),
@@ -1005,6 +1012,7 @@ impl PixServer {
         let marker = args.marker.clone();
         let global_id = args.global_id;
         let rtv_index = args.rtv_index;
+        let replay = analysis::replay_options(args.replay.as_ref());
         let capture_path = args.capture_path;
 
         let result = with_progress(
@@ -1020,6 +1028,7 @@ impl PixServer {
                 embed_image: embed,
                 max_dimension: max_dim,
                 replace_existing: true,
+                replay,
             }),
         )
         .await;
@@ -1103,9 +1112,113 @@ impl PixServer {
     )]
     async fn pix_compare_captures(
         &self,
+        context: RequestContext<RoleServer>,
         Parameters(args): Parameters<analysis::CompareCapturesArgs>,
     ) -> Result<Json<analysis::CompareReport>, String> {
-        done(analysis::handle_pix_compare_captures(args).await)
+        done(
+            with_progress(
+                &context,
+                "Comparing PIX captures",
+                analysis::handle_pix_compare_captures(args),
+            )
+            .await,
+        )
+    }
+
+    #[tool(
+        name = "pix_recapture_region",
+        description = "Cut a Global ID range out of a GPU capture into a new, smaller .wpix \
+                       (pixtool recapture-region). Use it to isolate a pass for faster replay, \
+                       sharing, or A/B experiments. Find Global IDs with pix_get_event_list.",
+        annotations(title = "Recapture region", destructive_hint = true),
+        output_schema = rmcp::handler::server::tool::schema_for_output::<derived::DerivedCaptureReport>()
+            .expect("DerivedCaptureReport must produce a valid object output schema"),
+    )]
+    async fn pix_recapture_region(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(args): Parameters<derived::RecaptureRegionArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = with_progress(
+            &context,
+            "Recapturing PIX capture region",
+            derived::handle_pix_recapture_region(args),
+        )
+        .await;
+        structured_call_result(result, |report| {
+            resources::local_artifact_resource(
+                &self.artifact_registry,
+                &report.output_path,
+                "PIX region recapture",
+                "application/octet-stream",
+            )
+            .into_iter()
+            .collect()
+        })
+    }
+
+    #[tool(
+        name = "pix_save_high_frequency_counters",
+        description = "Replay a GPU capture and save PIX High Frequency Counters (hardware \
+                       counter samples over time) to CSV. Returns the column list and row count; \
+                       read the CSV for the samples.",
+        annotations(title = "Save High Frequency Counters", destructive_hint = true),
+        output_schema = rmcp::handler::server::tool::schema_for_output::<derived::HighFrequencyCountersReport>()
+            .expect("HighFrequencyCountersReport must produce a valid object output schema"),
+    )]
+    async fn pix_save_high_frequency_counters(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(args): Parameters<derived::HighFrequencyCountersArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = with_progress(
+            &context,
+            "Collecting PIX High Frequency Counters",
+            derived::handle_pix_save_high_frequency_counters(args),
+        )
+        .await;
+        structured_call_result(result, |report| {
+            resources::local_artifact_resource(
+                &self.artifact_registry,
+                &report.output_path,
+                "PIX High Frequency Counters",
+                "text/csv",
+            )
+            .into_iter()
+            .collect()
+        })
+    }
+
+    #[tool(
+        name = "pix_upgrade_capture",
+        description = "Upgrade a .wpix saved by an older PIX version to the installed PIX format \
+                       (pixtool upgrade-gpu-capture), writing a new file and leaving the source \
+                       untouched.",
+        annotations(title = "Upgrade capture", destructive_hint = true),
+        output_schema = rmcp::handler::server::tool::schema_for_output::<derived::DerivedCaptureReport>()
+            .expect("DerivedCaptureReport must produce a valid object output schema"),
+    )]
+    async fn pix_upgrade_capture(
+        &self,
+        context: RequestContext<RoleServer>,
+        Parameters(args): Parameters<derived::UpgradeCaptureArgs>,
+    ) -> Result<CallToolResult, McpError> {
+        let result = with_progress(
+            &context,
+            "Upgrading PIX capture",
+            derived::handle_pix_upgrade_capture(args),
+        )
+        .await;
+        structured_call_result(result, |report| {
+            resources::local_artifact_resource(
+                &self.artifact_registry,
+                &report.output_path,
+                "Upgraded PIX capture",
+                "application/octet-stream",
+            )
+            .into_iter()
+            .collect()
+        })
     }
 
     #[tool(
@@ -1255,15 +1368,19 @@ impl ServerHandler for PixServer {
             .with_protocol_version(ProtocolVersion::LATEST)
             .with_instructions(
                 "Microsoft PIX debugging tools for DirectX 12. Run pix_status first to verify \
-                 setup. Use pix_capture_and_analyze for a one-shot launch+capture+triage, or \
-                 pix_gpu_capture_launch / pix_programmatic_capture / pix_gpu_capture to record. Analyze with \
-                 pix_analyze_frame (heuristic triage), pix_get_event_list (paginated), \
-                 pix_get_screenshot (returns the frame as an image), pix_list_counters, and \
+                 setup. Use pix_capture_and_analyze for a one-shot launch+capture+triage, \
+                 pix_launch then pix_gpu_capture(target_process_id) to capture a later frame, or \
+                 pix_programmatic_capture for an app-selected frame. Analyze with \
+                 pix_analyze_frame (heuristic triage), pix_get_event_list (cached replay with \
+                 server-side filters, column selection, and sorting), pix_get_screenshot (returns \
+                 the frame as an image), pix_list_counters, pix_save_high_frequency_counters, and \
                  pix_run_analysis (playback validation only; pixtool does not export debug-layer \
-                 messages). Reusable prompts guide rendering triage, frame profiling, and capture \
-                 comparison; completion suggests capture IDs from the resource catalog. Tool \
-                 cancellation terminates managed pixtool subprocesses. \
-                 pix_open_capture opens the PIX GUI."
+                 messages). pix_recapture_region isolates a Global ID range into a smaller \
+                 capture. If replay fails, retry analysis tools with replay options such as \
+                 recreate_at_gpuva. Timing Captures and GPU crash dumps are analyzed by PIX's own \
+                 MCP servers reported by pix_status. Reusable prompts guide rendering triage, \
+                 frame profiling, and capture comparison. Tool cancellation terminates managed \
+                 pixtool subprocesses. pix_open_capture opens the PIX GUI."
                     .to_string(),
             )
     }
@@ -1788,6 +1905,9 @@ mod tests {
             "pix_get_event_list",
             "pix_get_screenshot",
             "pix_capture_and_analyze",
+            "pix_recapture_region",
+            "pix_save_high_frequency_counters",
+            "pix_upgrade_capture",
         ] {
             let tool = tools
                 .iter()

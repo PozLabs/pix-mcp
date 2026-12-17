@@ -3,8 +3,8 @@
 ## Prerequisites
 
 1. **Rust 1.88 or newer** — install from <https://rustup.rs>
-2. **Microsoft PIX** — install from the Microsoft Store or
-   <https://devblogs.microsoft.com/pix/download/>
+2. **Microsoft PIX** — install from <https://devblogs.microsoft.com/pix/download/> (2612.15 or
+   later recommended; it also ships PIX's own `PixTimingCapturesMcp` and `DxDmpMcp` servers)
 3. **Visual Studio 2022 Build Tools** — install the **Desktop development with C++** workload,
    which includes the MSVC linker/toolset and Windows SDK required by Rust's Windows MSVC target
 4. **Windows** — PIX and `pixtool.exe` are Windows-only
@@ -41,9 +41,14 @@ npx @modelcontextprotocol/inspector cargo run --locked --release
 
 - MCP tool calls have a process-wide concurrency limit of eight by default; configure a value in
   `1..=64` with `PIX_MCP_MAX_CONCURRENT_TOOLS`. Calls wait at most 30 seconds for a global slot.
-  Foreground `pixtool` operations use a two-process pool and wait up to 30 seconds for a permit
-  before their execution timeout starts. Background launches use a separate four-process pool; a
-  fifth concurrent background launch fails immediately instead of waiting.
+  Foreground `pixtool` operations use three independent two-process pools (captures, replay/
+  analysis, and health probes) and wait up to 30 seconds for a permit before their execution
+  timeout starts. Background launches use a separate four-process pool; a fifth concurrent
+  background launch fails immediately instead of waiting.
+- Event-list exports are replayed once and cached (up to six per process) in private
+  `%TEMP%\pix-mcp-events-*` directories, keyed by capture path/size/mtime, counter pattern, queue,
+  and replay options. Pass `refresh: true` to replay again. The cache is removed on shutdown and
+  stale directories older than 24 hours are swept at startup.
 - MCP request cancellation drops the active tool future. Foreground `pixtool` operations time out
   after 10 minutes, background launches after 30 minutes, programmatic capture uses its requested
   1..=1800-second wait, and timing captures use their requested duration plus 30 seconds. Timed-out
@@ -67,7 +72,11 @@ npx @modelcontextprotocol/inspector cargo run --locked --release
   result reports the effective options; timing capture still requires elevation.
 - pixtool 2603.25 cannot faithfully represent application arguments containing spaces, beginning
   with `-`/`+`, or containing quotes/control characters. Such arguments are rejected before launch;
-  use the application's config/`autoexec` file or an environment variable instead.
+  use the application's config/`autoexec` file or the launch tools' `env` argument (pixtool
+  `--setenv`, at most 64 variables, values without spaces) instead.
+- `pix_launch` reports the launched application's PID as `target_process_id` when exactly one new
+  process with the executable's image name appears within 15 seconds (preferring descendants of
+  the pixtool launcher). Pass it to `pix_gpu_capture` to capture a later frame.
 - `pix_run_analysis` replays the capture with the D3D12 debug layer and validates playback, but
   pixtool does not export the debug-layer messages. Its issue list is therefore not a complete
   diagnostic inventory.
@@ -92,8 +101,10 @@ npx @modelcontextprotocol/inspector cargo run --locked --release
   counter-free retry for structural results. If replay/Developer Mode is unavailable it returns
   `metadata_only` with warnings rather than presenting file size as a performance result.
 - `pix_status` derives the installed version from the PIX directory, detects commands from the
-  binary's own help, and reports PixStorage presence. PixStorage is never loaded and arbitrary
-  SQLite/native timing queries are not exposed.
+  binary's own help, and reports PixStorage presence and PIX's companion MCP servers
+  (`PixTimingCapturesMcp.exe`, `DxDmpMcp.exe`, `DxDmp.exe`, and the DxDmp agent kit). PixStorage is
+  never loaded and arbitrary SQLite/native timing queries are not exposed; register
+  `PixTimingCapturesMcp.exe` as a separate MCP server to query Timing Captures.
 
 ## Local security policy
 
@@ -154,6 +165,9 @@ src/
     ├── launch.rs      # pix_launch, pix_launch_and_capture
     ├── capture.rs     # GPU/programmatic/timing capture, list/open captures
     ├── analysis.rs    # analyze, structural compare, event list, screenshot, counters, frame insights
+    ├── event_cache.rs # replay-once cache for event-list exports
+    ├── event_query.rs # streaming event-list filters, projection, and ordering
+    ├── derived.rs     # region recapture, High Frequency Counters, capture upgrade
     ├── workflow.rs    # pix_capture_and_analyze (one-shot launch+capture+analyze)
     └── resources.rs   # capture:// catalog and session-local artifact:// resources
 ```
